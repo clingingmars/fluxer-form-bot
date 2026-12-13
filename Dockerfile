@@ -8,7 +8,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates
 COPY requirements.txt ./
 RUN pip install --no-cache-dir -r requirements.txt
 
-COPY bighand.py config.json questions.json csw24.txt extra_words.txt ./
+COPY bighand.py config.json csw24.txt extra_words.txt ./
+# questions.json is private host config, bind-mounted at runtime (see compose.yaml)
 
 USER bot
 ENV PYTHONDONTWRITEBYTECODE=1

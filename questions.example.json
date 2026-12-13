@@ -1,0 +1,14 @@
+[
+  {
+    "text": "**Sample question** — replace this file with a private `questions.json` on the host (never commit real form content).",
+    "type": "multiple_choice",
+    "options": {
+      "A": "Yes",
+      "B": "No"
+    }
+  },
+  {
+    "text": "Open-ended sample — type any reply.",
+    "type": "open_ended"
+  }
+]

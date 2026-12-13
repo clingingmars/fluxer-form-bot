@@ -26,7 +26,7 @@ Test channels are not deleted automatically. Channel permissions control access 
 | `data/exam.db` | SQLite: exam attempts and `game_words` (created on first start) |
 | `csw24.txt` / `extra_words.txt` | Game dictionary (loaded at startup; restart after edits) |
 | `config.json` | Optional timer (`test_duration_minutes`) |
-| `questions.json` | Form / exam questions |
+| `questions.json` | **Private** form questions (host-only; not in git). Copy from `questions.example.json` |
 
 ## Create the Fluxer application
 
@@ -74,6 +74,15 @@ cp .env.example .env
 Invite the bot to both communities when using crosspost. Verified / Pending role IDs always refer to the exam guild (`GUILD_ID`).
 
 `config.json` and `questions.json` reload on each `!start`. `.env` and `bighand.py` changes need a restart.
+
+**Do not commit `questions.json`.** Real questionnaires stay on the host only. For a new checkout:
+
+```bash
+cp questions.example.json questions.json
+# edit questions.json with the private form
+```
+
+Compose bind-mounts `./questions.json` into the container read-only so form content is never baked into the image from git.
 
 ## Run with Docker
 

@@ -13,5 +13,7 @@ data/*
 !data/.gitkeep
 secrets/*
 !secrets/.gitkeep
+# Private form content — never commit real questionnaires
+questions.json
 *.bak
 *.bak-*
