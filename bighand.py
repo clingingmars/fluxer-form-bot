@@ -21,10 +21,21 @@ BASE_DIR = Path(__file__).resolve().parent
 DATA_DIR = Path(os.getenv("DATA_DIR", str(BASE_DIR))).resolve()
 DATA_DIR.mkdir(parents=True, exist_ok=True)
 
-TOKEN = os.environ["FLUXER_BOT_TOKEN"]
-GUILD_ID = os.environ["GUILD_ID"]
-OWNER_ID = os.environ["OWNER_ID"]
-RESULTS_CHANNEL_ID = os.environ["RESULTS_CHANNEL_ID"]
+TOKEN = os.environ["FLUXER_BOT_TOKEN"].strip()
+GUILD_ID = os.environ["GUILD_ID"].strip()
+OWNER_ID = os.environ["OWNER_ID"].strip()
+RESULTS_CHANNEL_ID = os.environ["RESULTS_CHANNEL_ID"].strip()
+_missing = [
+    name for name, value in (
+        ("FLUXER_BOT_TOKEN", TOKEN),
+        ("GUILD_ID", GUILD_ID),
+        ("OWNER_ID", OWNER_ID),
+        ("RESULTS_CHANNEL_ID", RESULTS_CHANNEL_ID),
+    )
+    if not value
+]
+if _missing:
+    raise SystemExit("Missing required environment variable(s): " + ", ".join(_missing))
 # Shared public testing channel; optional until created/configured.
 TAKE_TEST_CHANNEL_ID = os.getenv("TAKE_TEST_CHANNEL_ID", "").strip()
 if TAKE_TEST_CHANNEL_ID and not TAKE_TEST_CHANNEL_ID.isdigit():
