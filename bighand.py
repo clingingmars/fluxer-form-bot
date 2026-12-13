@@ -47,6 +47,25 @@ if GAME_CHANNEL_ID and not GAME_CHANNEL_ID.isdigit():
     raise ValueError("GAME_CHANNEL_ID must be a numeric channel ID")
 if GAME_CHANNEL_ID and GAME_CHANNEL_ID in (RESULTS_CHANNEL_ID, TAKE_TEST_CHANNEL_ID):
     raise ValueError("The game channel must differ from the results and test channels")
+# Optional mirror of results into another community the bot is invited to.
+CROSSPOST_RESULTS_CHANNEL_ID = os.getenv("CROSSPOST_RESULTS_CHANNEL_ID", "").strip()
+if CROSSPOST_RESULTS_CHANNEL_ID and not CROSSPOST_RESULTS_CHANNEL_ID.isdigit():
+    raise ValueError("CROSSPOST_RESULTS_CHANNEL_ID must be a numeric channel ID")
+if CROSSPOST_RESULTS_CHANNEL_ID and CROSSPOST_RESULTS_CHANNEL_ID in (
+    RESULTS_CHANNEL_ID, TAKE_TEST_CHANNEL_ID, GAME_CHANNEL_ID,
+):
+    raise ValueError(
+        "CROSSPOST_RESULTS_CHANNEL_ID must differ from the primary results, "
+        "shared test, and game channels"
+    )
+CROSSPOST_MODERATOR_ROLE_IDS = {
+    role.strip() for role in os.getenv("CROSSPOST_MODERATOR_ROLE_IDS", "").split(",")
+    if role.strip()
+}
+if any(not role.isdigit() for role in CROSSPOST_MODERATOR_ROLE_IDS):
+    raise ValueError(
+        "CROSSPOST_MODERATOR_ROLE_IDS must contain comma-separated numeric role IDs"
+    )
 WORD_FILE = BASE_DIR / "csw24.txt"
 # Optional: create Pending in Fluxer and add its ID to the service environment.
 PENDING_ROLE_ID = os.getenv("PENDING_ROLE_ID", "").strip()
@@ -63,6 +82,10 @@ if PENDING_ROLE_ID:
         raise ValueError("PENDING_ROLE_ID and VERIFIED_ROLE_ID must be numeric role IDs")
     if PENDING_ROLE_ID == VERIFIED_ROLE_ID or PENDING_ROLE_ID == GUILD_ID:
         raise ValueError("Pending must be a separate role, not Verified or @everyone")
+
+RESULTS_CHANNEL_IDS = {RESULTS_CHANNEL_ID}
+if CROSSPOST_RESULTS_CHANNEL_ID:
+    RESULTS_CHANNEL_IDS.add(CROSSPOST_RESULTS_CHANNEL_ID)
 
 API_URL = os.getenv("FLUXER_API_URL", 'https://ratdrome.com/api/v1').rstrip("/")
 
@@ -146,9 +169,10 @@ Private entry forms/exams, moderator review, and optional The Game word channel.
 • `!help` — this list
 • `!ping` — health check (results channel)
 • `!setup_test` — owner-only: create your private test channel (from results channel)
-• `!approve USER_ID` — grant Verified in the results channel (owner or `MODERATOR_ROLE_IDS`)
+• `!approve USER_ID` — grant Verified in the exam community (from the primary or crosspost results channel; owner or that channel's moderator roles)
 • `!purge` then reply `y` — wipe messages in the current test/retake channel (owner; not results)
 • Timer: set `test_duration_minutes` in `config.json` to a positive integer, or `null` for no deadline
+• Crosspost: set `CROSSPOST_RESULTS_CHANNEL_ID` to mirror results into another community; `CROSSPOST_MODERATOR_ROLE_IDS` for mods there
 
 **The Game** (when `GAME_CHANNEL_ID` is set)
 Post one lowercase dictionary word per message. Rules: alternate players, chain the last letter, no repeats. Prefix commands like `!help` are ignored here."""
@@ -364,29 +388,60 @@ async def purge(ctx, *, argument: str = ""):
     return
 
 
+async def announce_approval(text):
+    """Post an approval outcome to every configured results channel."""
+    for dest in (RESULTS_CHANNEL_ID, CROSSPOST_RESULTS_CHANNEL_ID):
+        if not dest:
+            continue
+        try:
+            await send(dest, text)
+        except Exception as error:
+            print(f"Approval announce failed for channel {dest}: {error}")
+
+
 @bot.command()
 async def approve(ctx, *, target: str = ""):
-    # Never accept approvals in candidate channels or another community.
-    if (str(ctx.channel_id) != RESULTS_CHANNEL_ID or not ctx.channel
-            or str(ctx.channel.guild_id) != GUILD_ID or ctx.author.bot):
+    # Primary or optional crosspost results channel only (not candidate channels).
+    if not ctx.channel or ctx.author.bot:
         return
+    reply_channel = str(ctx.channel_id)
+    if reply_channel not in RESULTS_CHANNEL_IDS:
+        return
+    approve_guild_id = str(ctx.channel.guild_id)
     try:
         authorized = str(ctx.author.id) == OWNER_ID
-        if not authorized and MODERATOR_ROLE_IDS:
-            moderator = await api("GET", f"/guilds/{GUILD_ID}/members/{ctx.author.id}")
-            authorized = bool(
-                MODERATOR_ROLE_IDS.intersection(str(role) for role in moderator.get("roles", []))
-            )
         if not authorized:
-            await send(RESULTS_CHANNEL_ID, "You are not authorized to approve candidates.")
+            if reply_channel == RESULTS_CHANNEL_ID and MODERATOR_ROLE_IDS:
+                moderator = await api(
+                    "GET", f"/guilds/{GUILD_ID}/members/{ctx.author.id}",
+                )
+                authorized = bool(
+                    MODERATOR_ROLE_IDS.intersection(
+                        str(role) for role in moderator.get("roles", [])
+                    )
+                )
+            elif (
+                reply_channel == CROSSPOST_RESULTS_CHANNEL_ID
+                and CROSSPOST_MODERATOR_ROLE_IDS
+            ):
+                moderator = await api(
+                    "GET", f"/guilds/{approve_guild_id}/members/{ctx.author.id}",
+                )
+                authorized = bool(
+                    CROSSPOST_MODERATOR_ROLE_IDS.intersection(
+                        str(role) for role in moderator.get("roles", [])
+                    )
+                )
+        if not authorized:
+            await send(reply_channel, "You are not authorized to approve candidates.")
             return
         match = re.fullmatch(r"(?:<@!?)?([0-9]+)>?", target.strip())
         if not match:
-            await send(RESULTS_CHANNEL_ID, "Usage: !approve USER_ID (or !approve @member)")
+            await send(reply_channel, "Usage: !approve USER_ID (or !approve @member)")
             return
         user_id = match.group(1)
         if not VERIFIED_ROLE_ID.isdigit():
-            await send(RESULTS_CHANNEL_ID, "Set VERIFIED_ROLE_ID in .env before approving.")
+            await send(reply_channel, "Set VERIFIED_ROLE_ID in .env before approving.")
             return
         # Require a submitted/expired test before allowing an approval command.
         attempt = db.execute(
@@ -394,16 +449,23 @@ async def approve(ctx, *, target: str = ""):
             (user_id,),
         ).fetchone()
         if not attempt or attempt["status"] not in ("completed", "expired"):
-            await send(RESULTS_CHANNEL_ID, "This member's latest attempt is not completed or expired. Wait for it to finish.")
+            await send(
+                reply_channel,
+                "This member's latest attempt is not completed or expired. Wait for it to finish.",
+            )
             return
+        # Roles are always applied in the exam community.
         member = await api("GET", f"/guilds/{GUILD_ID}/members/{user_id}")
         if member.get("user", {}).get("bot"):
-            await send(RESULTS_CHANNEL_ID, "Bot accounts cannot be approved as candidates.")
+            await send(reply_channel, "Bot accounts cannot be approved as candidates.")
             return
         await api("PUT", f"/guilds/{GUILD_ID}/members/{user_id}/roles/{VERIFIED_ROLE_ID}")
     except Exception as error:
         print(f"Approval failed: {error}")
-        await send(RESULTS_CHANNEL_ID, "Approval failed. Check the member ID, bot permissions, and role order.")
+        await send(
+            reply_channel,
+            "Approval failed. Check the member ID, bot permissions, and role order.",
+        )
         return
 
     # Verified was granted successfully even if cleanup fails afterwards.
@@ -414,8 +476,7 @@ async def approve(ctx, *, target: str = ""):
         except Exception as error:
             cleanup_failed = True
             print(f"Verified granted but Pending cleanup failed: {error}")
-    await send(
-        RESULTS_CHANNEL_ID,
+    await announce_approval(
         f"Approved member {user_id}: Verified assigned by moderator {ctx.author.id}."
         + (" Pending could not be removed; remove it manually." if cleanup_failed else ""),
     )
@@ -821,7 +882,7 @@ async def finish_exam(attempt_id, status):
         else "No automatically graded questions."
     )
     score_text += (
-        f"\nOpen-ended responses awaiting moderator review: "
+        f"\nResponses awaiting moderator review: "
         f"{manual_submitted}/{manual_total}."
     )
 
@@ -846,46 +907,59 @@ async def finish_exam(attempt_id, status):
     if summary_id:
         await sweep_channel(channel_id, summary_id)
 
-    try:
-        async def send_reports(manual):
-            for report, image, is_manual in reports:
-                if is_manual != manual:
-                    continue
-                for offset in range(0, len(report), 1750):
-                    await send(
-                        RESULTS_CHANNEL_ID,
-                        (f"{DIVIDER}\n" if offset == 0 else "")
-                        + f"Attempt #{attempt_id} — member {user_id}\n" + report[offset:offset + 1750],
-                        image=image if offset == 0 else None,
-                    )
-
-        await send_reports(False)
-
-        if graded_count:
-            summary = (
-                f"**Member ID:** {row['user_id']}\n"
-                f"**Channel:** <#{channel_id}>\n"
-                f"**Answered:** {len(answers)}/{len(questions)}\n"
-                f"**Score:** {score}/{graded_count}\n"
-                f"**Open-ended responses for review:** {manual_submitted}/{manual_total}"
-            )
-        else:
-            summary = (
-                f"**Member ID:** {row['user_id']}\n"
-                f"**Channel:** <#{channel_id}>\n"
-                "**Grading:** Manual review"
-            )
-        summary_embed = make_embed(summary, title=f"Entry test #{attempt_id}: {status}")
-        summary_embed["color"] = SUMMARY_COLOR
-        await send(RESULTS_CHANNEL_ID, DIVIDER, embed=summary_embed)
-        await send_reports(True)
-
-
-    except Exception as error:
-        print(
-            "Results delivery failed; answers remain in exam.db. "
-            f"Details: {error}"
+    if graded_count:
+        summary = (
+            f"**Member ID:** {row['user_id']}\n"
+            f"**Channel:** <#{channel_id}>\n"
+            f"**Answered:** {len(answers)}/{len(questions)}\n"
+            f"**Score:** {score}/{graded_count}\n"
+            f"**Responses for review:** {manual_submitted}/{manual_total}"
         )
+    else:
+        summary = (
+            f"**Member ID:** {row['user_id']}\n"
+            f"**Channel:** <#{channel_id}>\n"
+            "**Grading:** Manual review"
+        )
+    summary_embed = make_embed(summary, title=f"Entry test #{attempt_id}: {status}")
+    summary_embed["color"] = SUMMARY_COLOR
+
+    destinations = [RESULTS_CHANNEL_ID]
+    if CROSSPOST_RESULTS_CHANNEL_ID:
+        destinations.append(CROSSPOST_RESULTS_CHANNEL_ID)
+
+    for dest in destinations:
+        try:
+            await deliver_results_to_channel(
+                dest, attempt_id, user_id, summary_embed, reports,
+            )
+        except Exception as error:
+            label = "Crosspost" if dest == CROSSPOST_RESULTS_CHANNEL_ID else "Results"
+            print(
+                f"{label} delivery failed for channel {dest}; "
+                f"answers remain in exam.db. Details: {error}"
+            )
+
+
+async def deliver_results_to_channel(dest, attempt_id, user_id, summary_embed, reports):
+    """Post summary first, then full per-question reports (graded, then manual)."""
+    await send(dest, DIVIDER, embed=summary_embed)
+
+    async def send_reports(manual):
+        for report, image, is_manual in reports:
+            if is_manual != manual:
+                continue
+            for offset in range(0, len(report), 1750):
+                await send(
+                    dest,
+                    (f"{DIVIDER}\n" if offset == 0 else "")
+                    + f"Attempt #{attempt_id} — member {user_id}\n"
+                    + report[offset:offset + 1750],
+                    image=image if offset == 0 else None,
+                )
+
+    await send_reports(False)
+    await send_reports(True)
 
 
 async def watch_deadlines():

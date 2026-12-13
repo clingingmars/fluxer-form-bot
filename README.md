@@ -10,8 +10,8 @@ Upstream code came from another operator’s instance. The source keeps their re
 2. Optionally assigns Pending, then creates a private `test-USER_ID` channel.
 3. Candidate types `!start`. The bot loads `questions.json` / `config.json` (timer only if configured).
 4. Graded multiple-choice answers are scored automatically. Open-ended answers, picture responses, and choices without a `correct` letter go to moderator review.
-5. Results post to the private results channel. Completing a form does **not** auto-grant Verified.
-6. An authorized reviewer types `!approve USER_ID` in the results channel.
+5. Results post to the private results channel (summary first, then full reports). Optionally the same packet is mirrored to a second community. Completing a form does **not** auto-grant Verified.
+6. An authorized reviewer types `!approve USER_ID` in the primary or crosspost results channel; Verified is always granted in the exam community.
 7. `!purge` (confirm with `y`) clears messages in a test or retake channel.
 8. Enforces The Game rules in the configured game channel.
 
@@ -64,10 +64,14 @@ cp .env.example .env
 | `RESULTS_CHANNEL_ID` | yes | Private results channel |
 | `VERIFIED_ROLE_ID` | yes for `!approve` | Verified role |
 | `PENDING_ROLE_ID` | no | Blank disables auto-Pending |
-| `MODERATOR_ROLE_IDS` | no | Comma-separated; empty = owner only |
+| `MODERATOR_ROLE_IDS` | no | Comma-separated role IDs in the exam guild; empty = owner only there |
 | `TAKE_TEST_CHANNEL_ID` | no | Shared public test channel |
 | `GAME_CHANNEL_ID` | no | The Game channel |
+| `CROSSPOST_RESULTS_CHANNEL_ID` | no | Results channel in another community to mirror into |
+| `CROSSPOST_MODERATOR_ROLE_IDS` | no | Role IDs **in that other guild** who may `!approve` there; empty = owner only |
 | `DATA_DIR` | no | Default `.`; Compose sets `/data` |
+
+Invite the bot to both communities when using crosspost. Verified / Pending role IDs always refer to the exam guild (`GUILD_ID`).
 
 `config.json` and `questions.json` reload on each `!start`. `.env` and `bighand.py` changes need a restart.
 
@@ -99,7 +103,7 @@ Pushes to `main` run `py_compile` then SSH `deploy form-bot` into the host allow
 
 - `!ping` — health in results channel
 - `!setup_test` — owner-only private test channel
-- `!approve USER_ID` — grant Verified (and clear Pending if set)
+- `!approve USER_ID` — grant Verified in the exam guild (and clear Pending if set); works from the primary or crosspost results channel
 - `!purge` then `y` — wipe messages in the current test/retake channel
 
 ## Timer (`config.json`)
