@@ -29,7 +29,7 @@ RESULTS_CHANNEL_ID = os.environ["RESULTS_CHANNEL_ID"]
 TAKE_TEST_CHANNEL_ID = os.getenv("TAKE_TEST_CHANNEL_ID", "").strip()
 if TAKE_TEST_CHANNEL_ID and not TAKE_TEST_CHANNEL_ID.isdigit():
     raise ValueError("TAKE_TEST_CHANNEL_ID must be a numeric channel ID")
-if TAKE_TEST_CHANNEL_ID == RESULTS_CHANNEL_ID:
+if TAKE_TEST_CHANNEL_ID and TAKE_TEST_CHANNEL_ID == RESULTS_CHANNEL_ID:
     raise ValueError("The shared test channel must differ from the private results channel")
 GAME_CHANNEL_ID = os.getenv("GAME_CHANNEL_ID", "").strip()
 if GAME_CHANNEL_ID and not GAME_CHANNEL_ID.isdigit():
