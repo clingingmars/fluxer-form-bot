@@ -1,0 +1,29 @@
+services:
+  form-bot:
+    build: .
+    image: form-bot
+    restart: unless-stopped
+    env_file: .env
+    volumes:
+      - ./data:/data
+    user: "${UID:-1001}:${GID:-1001}"
+    read_only: true
+    tmpfs:
+      - /tmp
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    environment:
+      HOME: /tmp
+      DATA_DIR: /data
+    secrets:
+      - fluxer_bot_token
+    command:
+      - sh
+      - -c
+      - 'if [ -z "$$FLUXER_BOT_TOKEN" ] && [ -r /run/secrets/fluxer_bot_token ]; then export FLUXER_BOT_TOKEN="$$(cat /run/secrets/fluxer_bot_token)"; fi; exec python -u bighand.py'
+
+secrets:
+  fluxer_bot_token:
+    file: ./secrets/fluxer_bot_token

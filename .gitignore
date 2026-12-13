@@ -1,0 +1,17 @@
+.env
+.env.*
+!.env.example
+.venv/
+venv/
+__pycache__/
+*.pyc
+*.db
+*.db-*
+*.sqlite*
+*.log
+data/*
+!data/.gitkeep
+secrets/*
+!secrets/.gitkeep
+*.bak
+*.bak-*

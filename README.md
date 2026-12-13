@@ -1,0 +1,123 @@
+# Fluxer Form Bot
+
+Form Bot for a self-hosted Fluxer community: private entry exams, moderator review, optional Pending/Verified roles, and The Game word channel.
+
+Upstream code came from another operator’s instance. The source keeps their requested attribution comment naming **ratdrome**.
+
+## What it does
+
+1. Detects a human joining the configured community.
+2. Optionally assigns Pending, then creates a private `test-USER_ID` channel.
+3. Candidate types `!start`. The bot loads `questions.json` / `config.json` and starts the timer.
+4. Multiple-choice answers are graded automatically. Open-ended and picture responses go to moderator review.
+5. Results post to the private results channel. Completing a test does **not** auto-grant Verified.
+6. An authorized reviewer types `!approve USER_ID` in the results channel.
+7. `!purge` (confirm with `y`) clears messages in a test or retake channel.
+8. Enforces The Game rules in the configured game channel.
+
+Test channels are not deleted automatically. Channel permissions control access beyond Pending alone.
+
+## Important files
+
+| File | Purpose |
+| --- | --- |
+| `bighand.py` | Bot code |
+| `.env` | Secrets and IDs (not committed) |
+| `data/exam.db` | SQLite: exam attempts and `game_words` (created on first start) |
+| `csw24.txt` / `extra_words.txt` | Game dictionary (loaded at startup; restart after edits) |
+| `config.json` | `test_duration_minutes` |
+| `questions.json` | Exam questions |
+
+## Create the Fluxer application
+
+On **your** instance (not public Fluxer):
+
+1. User Settings → Developer → Applications → create e.g. **Form Bot**.
+2. Leave “Require OAuth2 code grant” off. Keep Public bot off if this community only.
+3. Copy the **bot token** (not the client secret).
+4. OAuth2 URL builder: `bot` scope only; authorize into the target community.
+
+Permissions: View Channels, Send Messages, Read Message History, Attach Files, Manage Channels, Manage Messages, Manage Roles / Manage Permissions as needed. Place the bot role above Pending and Verified.
+
+### Channels and roles
+
+- Create **Pending**, **Verified**, and moderator roles as needed.
+- `#welcome`: instructions to open `test-USER_ID` and type `!start` (no welcome channel ID required).
+- `#test-results`: private; bot + authorized mods only.
+- Private test channels: bot creates them outside a category — do not sync overwrites away.
+- Optional shared take-test and game channels via env vars below.
+
+## Configuration
+
+```bash
+cp .env.example .env
+# edit .env — at least FLUXER_BOT_TOKEN, FLUXER_API_URL, GUILD_ID,
+# OWNER_ID, RESULTS_CHANNEL_ID, VERIFIED_ROLE_ID
+```
+
+| Variable | Required | Purpose |
+| --- | --- | --- |
+| `FLUXER_BOT_TOKEN` | yes | Bot token (or `secrets/fluxer_bot_token`) |
+| `FLUXER_API_URL` | yes | API root, e.g. `https://chat.vetusdominium.com/api/v1` |
+| `GUILD_ID` | yes | Community ID |
+| `OWNER_ID` | yes | Owner / primary reviewer user ID |
+| `RESULTS_CHANNEL_ID` | yes | Private results channel |
+| `VERIFIED_ROLE_ID` | yes for `!approve` | Verified role |
+| `PENDING_ROLE_ID` | no | Blank disables auto-Pending |
+| `MODERATOR_ROLE_IDS` | no | Comma-separated; empty = owner only |
+| `TAKE_TEST_CHANNEL_ID` | no | Shared public test channel |
+| `GAME_CHANNEL_ID` | no | The Game channel |
+| `DATA_DIR` | no | Default `.`; Compose sets `/data` |
+
+`config.json` and `questions.json` reload on each `!start`. `.env` and `bighand.py` changes need a restart.
+
+## Run with Docker
+
+On this host Form Bot lives at `/home/admin/form-bot`.
+
+```bash
+cp .env.example .env
+# fill IDs and token; optionally: printf '%s' "$TOKEN" > secrets/fluxer_bot_token
+mkdir -p data
+docker compose up -d --build
+docker compose logs -f form-bot
+```
+
+Compose runs as UID/GID `1001` by default, read-only root filesystem, no capabilities, `./data` mounted at `/data` for `exam.db`.
+
+Smoke check: wait for a connected log line, then `!ping` in the results channel. Owner may use `!setup_test` there to create their own private test channel.
+
+### Deploy from GitHub
+
+Pushes to `main` run `py_compile` then SSH `deploy form-bot` into the host allowlist (`/home/admin/deploy/deploy.sh`).
+
+## Commands (operators)
+
+- `!ping` — health in results channel
+- `!setup_test` — owner-only private test channel
+- `!approve USER_ID` — grant Verified (and clear Pending if set)
+- `!purge` then `y` — wipe messages in the current test/retake channel
+
+## Questions format
+
+- Multiple choice: uppercase letter keys and a matching `correct` letter.
+- Open-ended: omit `options` / `correct`; one text message (not starting with `!`).
+- Optional local image path under the bot folder (not remote URLs).
+- Keep question text within about 1,500 characters.
+
+## Reset one user’s exam attempts
+
+Stop the container, then against `data/exam.db`:
+
+```bash
+sqlite3 data/exam.db "DELETE FROM exams WHERE user_id = 'USER_ID';"
+# Current schema also uses exam_attempts — prefer:
+sqlite3 data/exam.db "DELETE FROM exam_attempts WHERE user_id = 'USER_ID';"
+docker compose up -d
+```
+
+Clear only The Game records (not exam attempts):
+
+```bash
+sqlite3 data/exam.db "DELETE FROM game_words;"
+```
