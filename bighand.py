@@ -168,10 +168,11 @@ Private entry forms/exams, moderator review, and optional The Game word channel.
 **Operators**
 • `!help` — this list
 • `!ping` — health check (results channel)
-• `!setup_test` — owner-only: create your private test channel (from results channel)
-• `!approve USER_ID` — grant Verified in the exam community (from the primary or crosspost results channel; owner or that channel's moderator roles)
+• `!setup_test` — owner-only: create your private test channel (from the primary results channel or a thread under a results forum)
+• `!approve USER_ID` — grant Verified in the exam community (from the primary or crosspost results channel, or a result thread under a results forum; owner or that destination's moderator roles)
 • `!purge` then reply `y` — wipe messages in the current test/retake channel (owner; not results)
 • Timer: set `test_duration_minutes` in `config.json` to a positive integer, or `null` for no deadline
+• Results destination may be a text channel or a forum/media channel (one new post per attempt)
 • Crosspost: set `CROSSPOST_RESULTS_CHANNEL_ID` to mirror results into another community; `CROSSPOST_MODERATOR_ROLE_IDS` for mods there
 
 **The Game** (when `GAME_CHANNEL_ID` is set)
@@ -330,11 +331,12 @@ async def ping(ctx):
 
 @bot.command()
 async def setup_test(ctx):
-    # Only you can run this setup command, from the results channel.
+    # Only you can run this setup command, from the primary results channel
+    # (or a thread under a primary results forum).
     if str(ctx.author.id) != OWNER_ID:
         return
 
-    if str(ctx.channel.id) != RESULTS_CHANNEL_ID:
+    if await results_root_for_channel(ctx.channel) != RESULTS_CHANNEL_ID:
         return
 
     try:
@@ -388,30 +390,53 @@ async def purge(ctx, *, argument: str = ""):
     return
 
 
-async def announce_approval(text):
-    """Post an approval outcome to every configured results channel."""
+async def announce_approval(text, *, origin_channel_id=None, member_id=None):
+    """Post an approval outcome to every configured results destination.
+
+    Text channels get a normal message. Forum/media channels get a short new post
+    unless the command already ran inside a thread under that forum (then that
+    thread is used instead of opening another post).
+    """
     for dest in (RESULTS_CHANNEL_ID, CROSSPOST_RESULTS_CHANNEL_ID):
         if not dest:
             continue
         try:
-            await send(dest, text)
+            if origin_channel_id:
+                try:
+                    origin = await api("GET", f"/channels/{origin_channel_id}")
+                except Exception:
+                    origin = None
+                if (
+                    origin
+                    and is_thread_channel_type(origin.get("type"))
+                    and str(origin.get("parent_id") or "") == dest
+                ):
+                    await send(origin_channel_id, text)
+                    continue
+            channel = await api("GET", f"/channels/{dest}")
+            if is_forum_channel_type(channel.get("type")):
+                name = f"Approved — {member_id}" if member_id else "Approved"
+                await create_forum_post(dest, name, text)
+            else:
+                await send(dest, text)
         except Exception as error:
             print(f"Approval announce failed for channel {dest}: {error}")
 
 
 @bot.command()
 async def approve(ctx, *, target: str = ""):
-    # Primary or optional crosspost results channel only (not candidate channels).
+    # Primary/crosspost results channel, or a thread under a results forum.
     if not ctx.channel or ctx.author.bot:
         return
     reply_channel = str(ctx.channel_id)
-    if reply_channel not in RESULTS_CHANNEL_IDS:
+    results_root = await results_root_for_channel(ctx.channel)
+    if not results_root:
         return
     approve_guild_id = str(ctx.channel.guild_id)
     try:
         authorized = str(ctx.author.id) == OWNER_ID
         if not authorized:
-            if reply_channel == RESULTS_CHANNEL_ID and MODERATOR_ROLE_IDS:
+            if results_root == RESULTS_CHANNEL_ID and MODERATOR_ROLE_IDS:
                 moderator = await api(
                     "GET", f"/guilds/{GUILD_ID}/members/{ctx.author.id}",
                 )
@@ -421,7 +446,7 @@ async def approve(ctx, *, target: str = ""):
                     )
                 )
             elif (
-                reply_channel == CROSSPOST_RESULTS_CHANNEL_ID
+                results_root == CROSSPOST_RESULTS_CHANNEL_ID
                 and CROSSPOST_MODERATOR_ROLE_IDS
             ):
                 moderator = await api(
@@ -479,6 +504,8 @@ async def approve(ctx, *, target: str = ""):
     await announce_approval(
         f"Approved member {user_id}: Verified assigned by moderator {ctx.author.id}."
         + (" Pending could not be removed; remove it manually." if cleanup_failed else ""),
+        origin_channel_id=reply_channel,
+        member_id=user_id,
     )
 
 
@@ -941,9 +968,75 @@ async def finish_exam(attempt_id, status):
             )
 
 
+# Discord/Fluxer channel types used for results destinations.
+FORUM_CHANNEL_TYPES = {15, 16}  # guild forum, guild media
+THREAD_CHANNEL_TYPES = {10, 11, 12}  # announcement / public / private threads
+
+
+def is_forum_channel_type(channel_type):
+    try:
+        return int(channel_type) in FORUM_CHANNEL_TYPES
+    except (TypeError, ValueError):
+        return False
+
+
+def is_thread_channel_type(channel_type):
+    try:
+        return int(channel_type) in THREAD_CHANNEL_TYPES
+    except (TypeError, ValueError):
+        return False
+
+
+async def create_forum_post(forum_id, name, content, embed=None):
+    """Create a forum/media post; returns the new thread channel id."""
+    message = {
+        "content": content,
+        "allowed_mentions": {"parse": []},
+        "nonce": uuid.uuid4().hex,
+    }
+    if embed:
+        message["embeds"] = [embed]
+    thread = await api(
+        "POST",
+        f"/channels/{forum_id}/threads",
+        {
+            "name": str(name).replace("\n", " ").strip()[:100] or "Form result",
+            "message": message,
+        },
+    )
+    thread_id = str(thread.get("id") or "")
+    if not thread_id:
+        raise RuntimeError(f"Forum post in {forum_id} returned no thread id")
+    return thread_id
+
+
+async def resolve_results_post_target(dest, *, thread_name, starter_content, starter_embed=None):
+    """
+    Return the channel id to post follow-up messages into.
+    Forum/media destinations get a new post; text destinations are used as-is
+    after an optional starter message.
+    """
+    channel = await api("GET", f"/channels/{dest}")
+    if is_forum_channel_type(channel.get("type")):
+        return await create_forum_post(
+            dest, thread_name, starter_content, embed=starter_embed,
+        )
+    await send(dest, starter_content, embed=starter_embed)
+    return dest
+
+
 async def deliver_results_to_channel(dest, attempt_id, user_id, summary_embed, reports):
-    """Post summary first, then full per-question reports (graded, then manual)."""
-    await send(dest, DIVIDER, embed=summary_embed)
+    """Post summary first, then full per-question reports (graded, then manual).
+
+    When dest is a forum or media channel, opens a new post for this attempt and
+    writes the reports into that thread.
+    """
+    target = await resolve_results_post_target(
+        dest,
+        thread_name=f"Attempt #{attempt_id} — {user_id}",
+        starter_content=DIVIDER,
+        starter_embed=summary_embed,
+    )
 
     async def send_reports(manual):
         for report, image, is_manual in reports:
@@ -951,7 +1044,7 @@ async def deliver_results_to_channel(dest, attempt_id, user_id, summary_embed, r
                 continue
             for offset in range(0, len(report), 1750):
                 await send(
-                    dest,
+                    target,
                     (f"{DIVIDER}\n" if offset == 0 else "")
                     + f"Attempt #{attempt_id} — member {user_id}\n"
                     + report[offset:offset + 1750],
@@ -960,6 +1053,36 @@ async def deliver_results_to_channel(dest, attempt_id, user_id, summary_embed, r
 
     await send_reports(False)
     await send_reports(True)
+
+
+async def results_root_for_channel(channel):
+    """
+    Return RESULTS_CHANNEL_ID / CROSSPOST_RESULTS_CHANNEL_ID if this channel is
+    that destination or a thread under a forum/media results destination.
+    """
+    if not channel:
+        return None
+    channel_id = str(getattr(channel, "id", None) or getattr(channel, "channel_id", "") or "")
+    if channel_id in RESULTS_CHANNEL_IDS:
+        return channel_id
+    parent_id = getattr(channel, "parent_id", None)
+    if parent_id is None and hasattr(channel, "get"):
+        parent_id = channel.get("parent_id")
+    if parent_id is not None and str(parent_id) in RESULTS_CHANNEL_IDS:
+        return str(parent_id)
+    # Thread objects sometimes omit parent_id until fetched.
+    channel_type = getattr(channel, "type", None)
+    if channel_type is None and hasattr(channel, "get"):
+        channel_type = channel.get("type")
+    if channel_id and is_thread_channel_type(channel_type):
+        try:
+            data = await api("GET", f"/channels/{channel_id}")
+        except Exception:
+            return None
+        parent = data.get("parent_id")
+        if parent is not None and str(parent) in RESULTS_CHANNEL_IDS:
+            return str(parent)
+    return None
 
 
 async def watch_deadlines():
