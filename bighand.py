@@ -130,6 +130,27 @@ EMBED_COLOR = 0x9a602d
 DIVIDER = "─" * 30
 SUMMARY_COLOR = 0xFFDB00
 
+PROFILE_BIO = "Private entry exams and The Game. Try `!help`"
+
+HELP = """**Fluxer Form Bot**
+Private entry exams, moderator review, and optional The Game word channel.
+
+**Candidates** (your private `test-USER_ID` channel, or the shared take-test channel if configured)
+• `!start` / `!retake` — begin the timed exam (`questions.json` / `config.json` reload each start)
+• `!question` — show the current question again
+• Answer multiple-choice with one letter (A, B, …). Open-ended: one plain-text reply (not starting with `!`).
+• Finishing the exam does **not** auto-grant Verified; a moderator approves you separately.
+
+**Operators**
+• `!help` — this list
+• `!ping` — health check (results channel)
+• `!setup_test` — owner-only: create your private test channel (from results channel)
+• `!approve USER_ID` — grant Verified in the results channel (owner or `MODERATOR_ROLE_IDS`)
+• `!purge` then reply `y` — wipe messages in the current test/retake channel (owner; not results)
+
+**The Game** (when `GAME_CHANNEL_ID` is set)
+Post one lowercase dictionary word per message. Rules: alternate players, chain the last letter, no repeats. Prefix commands like `!help` are ignored here."""
+
 
 def make_embed(description, title=None, image=None):
     embed = {"description": description, "color": EMBED_COLOR}
@@ -216,6 +237,19 @@ async def create_test_channel(user_id):
         return channel["id"]
 
 
+async def publish_profile_bio():
+    bio = PROFILE_BIO
+    bot_id = str(bot.user.id)
+    try:
+        member = await api("GET", f"/guilds/{GUILD_ID}/members/{bot_id}")
+        if member.get("bio") == bio:
+            return
+        await api("PATCH", f"/guilds/{GUILD_ID}/members/{bot_id}", {"bio": bio})
+        print(f"Set member bio in guild {GUILD_ID}")
+    except Exception as error:
+        print(f"Member bio failed for guild {GUILD_ID}: {error}")
+
+
 @bot.event
 async def on_ready():
     global timer_task
@@ -224,8 +258,23 @@ async def on_ready():
     print("Pending auto-role: enabled" if PENDING_ROLE_ID else
           "Pending auto-role: disabled (set PENDING_ROLE_ID in .env to enable)")
 
+    if bot._gateway:
+        try:
+            await bot._gateway.update_presence(
+                status="online", activity_name="!help", activity_type=0,
+            )
+        except Exception as error:
+            print(f"Presence update failed: {error}")
+
+    asyncio.create_task(publish_profile_bio())
+
     if timer_task is None or timer_task.done():
         timer_task = asyncio.create_task(watch_deadlines())
+
+
+@bot.command()
+async def help(ctx):
+    await ctx.reply(HELP)
 
 
 @bot.command()
@@ -992,6 +1041,8 @@ async def on_message(message):
     user_id = str(message.author.id)
     text = message.content.strip()
     if GAME_CHANNEL_ID and channel_id == GAME_CHANNEL_ID:
+        if text.startswith("!"):
+            return
         await handle_game_message(message, user_id, channel_id)
         return
     pending_expiry = purge_pending.get(channel_id)
