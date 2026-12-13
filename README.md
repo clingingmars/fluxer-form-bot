@@ -10,8 +10,8 @@ Upstream code came from another operator’s instance. The source keeps their re
 2. Optionally assigns Pending, then creates a private `test-USER_ID` channel.
 3. Candidate types `!start`. The bot loads `questions.json` / `config.json` (timer only if configured).
 4. Graded multiple-choice answers are scored automatically. Open-ended answers, picture responses, and choices without a `correct` letter go to moderator review.
-5. Results post to the private results channel. Completing a form does **not** auto-grant Verified.
-6. An authorized reviewer types `!approve USER_ID` in the results channel.
+5. Results post to the private results destination (summary first, then full reports). That destination may be a text channel or a **forum/media** channel (one new post/thread per attempt). Optionally the same packet is mirrored to a second community. Completing a form does **not** auto-grant Verified.
+6. An authorized reviewer types `!approve USER_ID` in the primary or crosspost results channel, or inside a result thread under a results forum; Verified is always granted in the exam community.
 7. `!purge` (confirm with `y`) clears messages in a test or retake channel.
 8. Enforces The Game rules in the configured game channel.
 
@@ -43,7 +43,7 @@ Permissions: View Channels, Send Messages, Read Message History, Attach Files, M
 
 - Create **Pending**, **Verified**, and moderator roles as needed.
 - `#welcome`: instructions to open `test-USER_ID` and type `!start` (no welcome channel ID required).
-- `#test-results`: private; bot + authorized mods only.
+- `#test-results`: private text channel **or** forum/media channel; bot + authorized mods only. Forum destinations get one new post per finished attempt (Create Posts / Send Messages in Threads as needed).
 - Private test channels: bot creates them outside a category — do not sync overwrites away.
 - Optional shared take-test and game channels via env vars below.
 
@@ -61,13 +61,17 @@ cp .env.example .env
 | `FLUXER_API_URL` | yes | API root, e.g. `https://chat.vetusdominium.com/api/v1` |
 | `GUILD_ID` | yes | Community ID |
 | `OWNER_ID` | yes | Owner / primary reviewer user ID |
-| `RESULTS_CHANNEL_ID` | yes | Private results channel |
+| `RESULTS_CHANNEL_ID` | yes | Private results text channel or forum/media channel |
 | `VERIFIED_ROLE_ID` | yes for `!approve` | Verified role |
 | `PENDING_ROLE_ID` | no | Blank disables auto-Pending |
-| `MODERATOR_ROLE_IDS` | no | Comma-separated; empty = owner only |
+| `MODERATOR_ROLE_IDS` | no | Comma-separated role IDs in the exam guild; empty = owner only there |
 | `TAKE_TEST_CHANNEL_ID` | no | Shared public test channel |
 | `GAME_CHANNEL_ID` | no | The Game channel |
+| `CROSSPOST_RESULTS_CHANNEL_ID` | no | Results text or forum channel in another community to mirror into |
+| `CROSSPOST_MODERATOR_ROLE_IDS` | no | Role IDs **in that other guild** who may `!approve` there; empty = owner only |
 | `DATA_DIR` | no | Default `.`; Compose sets `/data` |
+
+Invite the bot to both communities when using crosspost. Verified / Pending role IDs always refer to the exam guild (`GUILD_ID`).
 
 `config.json` and `questions.json` reload on each `!start`. `.env` and `bighand.py` changes need a restart.
 
@@ -98,8 +102,8 @@ Pushes to `main` run `py_compile` then SSH `deploy form-bot` into the host allow
 ### Operators
 
 - `!ping` — health in results channel
-- `!setup_test` — owner-only private test channel
-- `!approve USER_ID` — grant Verified (and clear Pending if set)
+- `!setup_test` — owner-only private test channel (from primary results channel or a thread under a results forum)
+- `!approve USER_ID` — grant Verified in the exam guild (and clear Pending if set); works from the primary or crosspost results channel, or a result thread under a results forum
 - `!purge` then `y` — wipe messages in the current test/retake channel
 
 ## Timer (`config.json`)
