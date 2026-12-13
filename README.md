@@ -91,7 +91,11 @@ Smoke check: wait for a connected log line, then `!ping` in the results channel.
 
 Pushes to `main` run `py_compile` then SSH `deploy form-bot` into the host allowlist (`/home/admin/deploy/deploy.sh`).
 
-## Commands (operators)
+## Commands
+
+- `!help` — command list for candidates and operators
+
+### Operators
 
 - `!ping` — health in results channel
 - `!setup_test` — owner-only private test channel
