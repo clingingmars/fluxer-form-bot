@@ -108,7 +108,7 @@ Pushes to `main` run `py_compile` then SSH `deploy form-bot` into the host allow
 { "test_duration_minutes": null }
 ```
 
-- `null` (default) — no deadline; the attempt stays active until the candidate finishes.
+- `null` (default) — no deadline; the attempt stays active until the candidate finishes. Use `!retake` to abandon an untimed attempt and start over (partial answers are still posted for review; abandoned attempts are not approved).
 - Positive integer — expire the attempt after that many minutes.
 
 ## Questions format

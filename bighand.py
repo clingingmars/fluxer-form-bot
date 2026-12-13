@@ -136,7 +136,7 @@ HELP = """**Fluxer Form Bot**
 Private entry forms/exams, moderator review, and optional The Game word channel.
 
 **Candidates** (your private `test-USER_ID` channel, or the shared take-test channel if configured)
-• `!start` / `!retake` — begin (`questions.json` / `config.json` reload each start; timer only if configured)
+• `!start` / `!retake` — begin (`questions.json` / `config.json` reload each start; timer only if configured). On an untimed attempt, `!retake` abandons and starts over.
 • `!question` — show the current question again
 • Multiple choice: reply with one letter (A, B, …). Choices without a set answer go to moderator review.
 • Open-ended: one plain-text reply (not starting with `!`).
@@ -821,15 +821,16 @@ async def finish_exam(attempt_id, status):
         else "No automatically graded questions."
     )
     score_text += (
-        f"\nOpen-ended responses awaiting moderator review: "
+        f"\nResponses awaiting moderator review: "
         f"{manual_submitted}/{manual_total}."
     )
 
-    notice = (
-        "Test completed."
-        if status == "completed"
-        else "**Time is up.**"
-    )
+    if status == "completed":
+        notice = "Test completed."
+    elif status == "abandoned":
+        notice = "Attempt abandoned."
+    else:
+        notice = "**Time is up.**"
 
     summary_id = None
     try:
@@ -867,7 +868,7 @@ async def finish_exam(attempt_id, status):
                 f"**Channel:** <#{channel_id}>\n"
                 f"**Answered:** {len(answers)}/{len(questions)}\n"
                 f"**Score:** {score}/{graded_count}\n"
-                f"**Open-ended responses for review:** {manual_submitted}/{manual_total}"
+                f"**Responses for review:** {manual_submitted}/{manual_total}"
             )
         else:
             summary = (
@@ -1109,18 +1110,23 @@ async def on_message(message):
         command = text.lower()
         if command in ("!start", "!retake"):
             if active:
-                if active["deadline"] > 0:
-                    active_hint = (
-                        "Finish it or wait for its deadline; the timer cannot be restarted."
-                    )
+                # Untimed attempts never expire; !retake abandons them so candidates are not stuck.
+                if active["deadline"] <= 0 and command == "!retake":
+                    await finish_exam(active["attempt_id"], "abandoned")
+                    active = None
                 else:
-                    active_hint = (
-                        "Finish it first; this attempt has no time limit and cannot be restarted."
-                    )
-                await candidate_notice(channel_id, user_id,
-                    f"Attempt #{active['attempt_id']} is already active in <#{active['channel_id']}>. "
-                    + active_hint)
-                return
+                    if active["deadline"] > 0:
+                        active_hint = (
+                            "Finish it or wait for its deadline; the timer cannot be restarted."
+                        )
+                    else:
+                        active_hint = (
+                            "Finish it, or type !retake to abandon and start over."
+                        )
+                    await candidate_notice(channel_id, user_id,
+                        f"Attempt #{active['attempt_id']} is already active in <#{active['channel_id']}>. "
+                        + active_hint)
+                    return
             # Remember start commands across reconnects/restarts to avoid replay-created retakes.
             with db:
                 inserted = db.execute(
