@@ -393,30 +393,31 @@ async def purge(ctx, *, argument: str = ""):
 async def announce_approval(text, *, origin_channel_id=None, member_id=None):
     """Post an approval outcome to every configured results destination.
 
-    Text channels get a normal message. Forum/media channels get a short new post
-    unless the command already ran inside a thread under that forum (then that
-    thread is used instead of opening another post).
+    Text channels always get a normal message in the channel itself. Forum/media
+    channels get a short new post, unless the command already ran inside a
+    thread under that forum (then that thread is used instead of opening
+    another post).
     """
     for dest in (RESULTS_CHANNEL_ID, CROSSPOST_RESULTS_CHANNEL_ID):
         if not dest:
             continue
         try:
-            if origin_channel_id:
-                try:
-                    origin = await api("GET", f"/channels/{origin_channel_id}")
-                except Exception:
-                    origin = None
-                if (
-                    origin
-                    and is_thread_channel_type(origin.get("type"))
-                    and str(origin.get("parent_id") or "") == dest
-                ):
-                    await send(origin_channel_id, text)
-                    continue
             channel = await api("GET", f"/channels/{dest}")
             if is_forum_channel_type(channel.get("type")):
+                if origin_channel_id:
+                    try:
+                        origin = await api("GET", f"/channels/{origin_channel_id}")
+                    except Exception:
+                        origin = None
+                    if (
+                        origin
+                        and is_thread_channel_type(origin.get("type"))
+                        and str(origin.get("parent_id") or "") == dest
+                    ):
+                        await send(origin_channel_id, text)
+                        continue
                 name = f"Approved — {member_id}" if member_id else "Approved"
-                await create_forum_post(dest, name, text)
+                await create_forum_post(dest, name, text, channel=channel)
             else:
                 await send(dest, text)
         except Exception as error:
@@ -512,10 +513,11 @@ async def approve(ctx, *, target: str = ""):
 async def report_role_error(action, user_id, error):
     print(f"{action} for member {user_id} failed: {error}")
     try:
-        await send(
+        await post_results_notice(
             RESULTS_CHANNEL_ID,
             f"Role setup needs attention for member {user_id}: {action} failed. "
             "Check role IDs, Manage Roles, and the bot's role position.",
+            thread_name=f"Role error — {user_id}",
         )
     except Exception:
         pass
@@ -971,6 +973,7 @@ async def finish_exam(attempt_id, status):
 # Discord/Fluxer channel types used for results destinations.
 FORUM_CHANNEL_TYPES = {15, 16}  # guild forum, guild media
 THREAD_CHANNEL_TYPES = {10, 11, 12}  # announcement / public / private threads
+FORUM_REQUIRE_TAG = 1 << 4
 
 
 def is_forum_channel_type(channel_type):
@@ -987,8 +990,29 @@ def is_thread_channel_type(channel_type):
         return False
 
 
-async def create_forum_post(forum_id, name, content, embed=None):
+def forum_tags_for_new_post(channel):
+    """Return applied_tags when the forum requires a tag; otherwise None."""
+    if not channel:
+        return None
+    try:
+        flags = int(channel.get("flags") or 0)
+    except (TypeError, ValueError):
+        flags = 0
+    if not (flags & FORUM_REQUIRE_TAG):
+        return None
+    for tag in channel.get("available_tags") or []:
+        if not isinstance(tag, dict):
+            continue
+        tag_id = tag.get("id")
+        if tag_id is not None:
+            return [str(tag_id)]
+    return None
+
+
+async def create_forum_post(forum_id, name, content, embed=None, channel=None):
     """Create a forum/media post; returns the new thread channel id."""
+    if channel is None:
+        channel = await api("GET", f"/channels/{forum_id}")
     message = {
         "content": content,
         "allowed_mentions": {"parse": []},
@@ -996,18 +1020,31 @@ async def create_forum_post(forum_id, name, content, embed=None):
     }
     if embed:
         message["embeds"] = [embed]
+    body = {
+        "name": str(name).replace("\n", " ").strip()[:100] or "Form result",
+        "message": message,
+    }
+    tags = forum_tags_for_new_post(channel)
+    if tags:
+        body["applied_tags"] = tags
     thread = await api(
         "POST",
         f"/channels/{forum_id}/threads",
-        {
-            "name": str(name).replace("\n", " ").strip()[:100] or "Form result",
-            "message": message,
-        },
+        body,
     )
     thread_id = str(thread.get("id") or "")
     if not thread_id:
         raise RuntimeError(f"Forum post in {forum_id} returned no thread id")
     return thread_id
+
+
+async def post_results_notice(dest, text, *, thread_name="Form Bot notice"):
+    """Post a short notice to a text results channel or as a forum/media post."""
+    channel = await api("GET", f"/channels/{dest}")
+    if is_forum_channel_type(channel.get("type")):
+        await create_forum_post(dest, thread_name, text, channel=channel)
+    else:
+        await send(dest, text)
 
 
 async def resolve_results_post_target(dest, *, thread_name, starter_content, starter_embed=None):
@@ -1019,7 +1056,7 @@ async def resolve_results_post_target(dest, *, thread_name, starter_content, sta
     channel = await api("GET", f"/channels/{dest}")
     if is_forum_channel_type(channel.get("type")):
         return await create_forum_post(
-            dest, thread_name, starter_content, embed=starter_embed,
+            dest, thread_name, starter_content, embed=starter_embed, channel=channel,
         )
     await send(dest, starter_content, embed=starter_embed)
     return dest
