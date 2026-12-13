@@ -133,13 +133,14 @@ SUMMARY_COLOR = 0xFFDB00
 PROFILE_BIO = "Private entry exams and The Game. Try `!help`"
 
 HELP = """**Fluxer Form Bot**
-Private entry exams, moderator review, and optional The Game word channel.
+Private entry forms/exams, moderator review, and optional The Game word channel.
 
 **Candidates** (your private `test-USER_ID` channel, or the shared take-test channel if configured)
-• `!start` / `!retake` — begin the timed exam (`questions.json` / `config.json` reload each start)
+• `!start` / `!retake` — begin (`questions.json` / `config.json` reload each start; timer only if configured)
 • `!question` — show the current question again
-• Answer multiple-choice with one letter (A, B, …). Open-ended: one plain-text reply (not starting with `!`).
-• Finishing the exam does **not** auto-grant Verified; a moderator approves you separately.
+• Multiple choice: reply with one letter (A, B, …). Choices without a set answer go to moderator review.
+• Open-ended: one plain-text reply (not starting with `!`).
+• Finishing does **not** auto-grant Verified; a moderator approves you separately.
 
 **Operators**
 • `!help` — this list
@@ -147,6 +148,7 @@ Private entry exams, moderator review, and optional The Game word channel.
 • `!setup_test` — owner-only: create your private test channel (from results channel)
 • `!approve USER_ID` — grant Verified in the results channel (owner or `MODERATOR_ROLE_IDS`)
 • `!purge` then reply `y` — wipe messages in the current test/retake channel (owner; not results)
+• Timer: set `test_duration_minutes` in `config.json` to a positive integer, or `null` for no deadline
 
 **The Game** (when `GAME_CHANNEL_ID` is set)
 Post one lowercase dictionary word per message. Rules: alternate players, chain the last letter, no repeats. Prefix commands like `!help` are ignored here."""
@@ -174,9 +176,34 @@ async def send(channel_id, text, image=None, mention_user=None, embed=None):
 
 def current_duration_text():
     try:
-        return f"{load_config()['test_duration_minutes']}-minute"
+        minutes = load_config()["test_duration_minutes"]
     except (OSError, ValueError):
         return "timed"
+    if minutes is None:
+        return "untimed"
+    return f"{minutes}-minute"
+
+
+def welcome_intro_text():
+    try:
+        minutes = load_config()["test_duration_minutes"]
+    except (OSError, ValueError):
+        return (
+            "Welcome! This is an isolated test chamber.\n"
+            "Ask a moderator if the form timing looks wrong.\n\n"
+            "**Type !start when ready.**"
+        )
+    if minutes is None:
+        return (
+            "Welcome! This is an isolated test chamber.\n"
+            "This form has no time limit.\n\n"
+            "**Type !start when ready.**"
+        )
+    return (
+        "Welcome! This is an isolated test chamber.\n"
+        f"You must suffer a {minutes}-minute test to enter the laboratory.\n\n"
+        "**Type !start when ready.**"
+    )
 
 
 async def create_test_channel(user_id):
@@ -227,12 +254,7 @@ async def create_test_channel(user_id):
             },
         )
 
-        await send(
-            channel["id"],
-            "Welcome! This is an isolated test chamber.\n"
-            f"You must suffer a {current_duration_text()} test to enter the laboratory.\n\n"
-            "**Type !start when ready.**" ,
-        )
+        await send(channel["id"], welcome_intro_text())
 
         return channel["id"]
 
@@ -587,8 +609,13 @@ def load_config():
     if not isinstance(config, dict):
         raise ValueError("config.json must contain a JSON object")
     minutes = config.get("test_duration_minutes")
-    if type(minutes) is not int or minutes < 1:
-        raise ValueError("test_duration_minutes must be a positive whole number")
+    # null / omitted = no timer; a positive int enables a deadline.
+    if minutes is None:
+        config = {**config, "test_duration_minutes": None}
+    elif type(minutes) is not int or minutes < 1:
+        raise ValueError(
+            "test_duration_minutes must be null (no timer) or a positive whole number"
+        )
     unknown = set(config) - {"test_duration_minutes"}
     if unknown:
         raise ValueError("Unknown config.json setting: " + ", ".join(sorted(unknown)))
@@ -635,11 +662,13 @@ def load_questions():
                 )
 
             if question_type == "multiple_choice":
-                correct = question.get("correct")
-                if not isinstance(correct, str) or correct not in options:
-                    raise ValueError(
-                        f"{label}: correct must match one of the option letters"
-                    )
+                # Omit correct for ungraded choices (Yes/No, affirmations) → mod review.
+                if "correct" in question:
+                    correct = question.get("correct")
+                    if not isinstance(correct, str) or correct not in options:
+                        raise ValueError(
+                            f"{label}: correct must match one of the option letters"
+                        )
             elif "correct" in question:
                 raise ValueError(
                     f"{label}: random_choice questions must omit correct")
@@ -863,10 +892,11 @@ async def watch_deadlines():
     while True:
         try:
             async with exam_lock:
+                # deadline <= 0 means untimed (no expiry).
                 expired = db.execute(
                     """
                     SELECT attempt_id FROM exam_attempts
-                    WHERE status = 'active' AND deadline <= ?
+                    WHERE status = 'active' AND deadline > 0 AND deadline <= ?
                     """,
                     (time.time(),),
                 ).fetchall()
@@ -896,25 +926,31 @@ async def start_attempt(channel_id, user_id):
     except (OSError, ValueError) as error:
         print(f"Cannot start test: {error}")
         await candidate_notice(channel_id, user_id,
-            "The test configuration needs attention. Contact a moderator. Your timer has not started.")
+            "The test configuration needs attention. Contact a moderator. Your attempt has not started.")
         return
     now = time.time()
+    # -1 = no timer; positive unix time = expire at that deadline.
+    deadline = -1.0 if duration_minutes is None else now + duration_minutes * 60
     with db:
         cursor = db.execute(
             """INSERT INTO exam_attempts
             (channel_id,user_id,created_at,deadline,questions,answers,status)
             VALUES (?,?,?,?,?,?,?)""",
-            (channel_id,user_id,now,now + duration_minutes * 60,
+            (channel_id,user_id,now,deadline,
              json.dumps(questions),"[]","active"),
         )
     attempt_id = cursor.lastrowid
+    if duration_minutes is None:
+        title = f"Attempt #{attempt_id}: your form has started (no time limit)."
+    else:
+        title = f"Attempt #{attempt_id}: your {duration_minutes}-minute test has started."
     await send(
         channel_id, f"<@{user_id}>", mention_user=user_id,
         embed=make_embed(
             "Multiple Choice: reply with a single letter - written responses are NOT recorded.\n"
             "Open Ended: reply with a single text response.\n"
             "All answers are final - no edits.",
-            title=f"Attempt #{attempt_id}: your {duration_minutes}-minute test has started.",
+            title=title,
         ),
     )
     ids = await present_question(channel_id, questions, 0, user_id, attempt_id)
@@ -1066,16 +1102,24 @@ async def on_message(message):
             "SELECT * FROM exam_attempts WHERE user_id = ? AND status='active'",
             (user_id,),
         ).fetchone()
-        # Expire only this user's overdue attempt before processing a new command.
-        if active and time.time() >= active["deadline"]:
+        # Expire only this user's overdue timed attempt before processing a new command.
+        if active and active["deadline"] > 0 and time.time() >= active["deadline"]:
             await finish_exam(active["attempt_id"], "expired")
             active = None
         command = text.lower()
         if command in ("!start", "!retake"):
             if active:
+                if active["deadline"] > 0:
+                    active_hint = (
+                        "Finish it or wait for its deadline; the timer cannot be restarted."
+                    )
+                else:
+                    active_hint = (
+                        "Finish it first; this attempt has no time limit and cannot be restarted."
+                    )
                 await candidate_notice(channel_id, user_id,
                     f"Attempt #{active['attempt_id']} is already active in <#{active['channel_id']}>. "
-                    "Finish it or wait for its deadline; the timer cannot be restarted.")
+                    + active_hint)
                 return
             # Remember start commands across reconnects/restarts to avoid replay-created retakes.
             with db:

@@ -8,9 +8,9 @@ Upstream code came from another operator’s instance. The source keeps their re
 
 1. Detects a human joining the configured community.
 2. Optionally assigns Pending, then creates a private `test-USER_ID` channel.
-3. Candidate types `!start`. The bot loads `questions.json` / `config.json` and starts the timer.
-4. Multiple-choice answers are graded automatically. Open-ended and picture responses go to moderator review.
-5. Results post to the private results channel. Completing a test does **not** auto-grant Verified.
+3. Candidate types `!start`. The bot loads `questions.json` / `config.json` (timer only if configured).
+4. Graded multiple-choice answers are scored automatically. Open-ended answers, picture responses, and choices without a `correct` letter go to moderator review.
+5. Results post to the private results channel. Completing a form does **not** auto-grant Verified.
 6. An authorized reviewer types `!approve USER_ID` in the results channel.
 7. `!purge` (confirm with `y`) clears messages in a test or retake channel.
 8. Enforces The Game rules in the configured game channel.
@@ -25,8 +25,8 @@ Test channels are not deleted automatically. Channel permissions control access 
 | `.env` | Secrets and IDs (not committed) |
 | `data/exam.db` | SQLite: exam attempts and `game_words` (created on first start) |
 | `csw24.txt` / `extra_words.txt` | Game dictionary (loaded at startup; restart after edits) |
-| `config.json` | `test_duration_minutes` |
-| `questions.json` | Exam questions |
+| `config.json` | Optional timer (`test_duration_minutes`) |
+| `questions.json` | Form / exam questions |
 
 ## Create the Fluxer application
 
@@ -102,9 +102,28 @@ Pushes to `main` run `py_compile` then SSH `deploy form-bot` into the host allow
 - `!approve USER_ID` — grant Verified (and clear Pending if set)
 - `!purge` then `y` — wipe messages in the current test/retake channel
 
+## Timer (`config.json`)
+
+```json
+{ "test_duration_minutes": null }
+```
+
+- `null` (default) — no deadline; the attempt stays active until the candidate finishes.
+- Positive integer — expire the attempt after that many minutes.
+
 ## Questions format
 
-- Multiple choice: uppercase letter keys and a matching `correct` letter.
+- Graded multiple choice: uppercase letter `options` and a matching `correct` letter.
+- Ungraded choice (Yes/No, affirmations): `options` only — omit `correct`; answer goes to moderator review.
+
+```json
+{
+  "text": "Do you agree to the rules?",
+  "type": "multiple_choice",
+  "options": { "A": "Yes", "B": "No" }
+}
+```
+
 - Open-ended: omit `options` / `correct`; one text message (not starting with `!`).
 - Optional local image path under the bot folder (not remote URLs).
 - Keep question text within about 1,500 characters.
