@@ -179,7 +179,7 @@ Private entry forms/exams, moderator review, and optional The Game word channel.
 • `!formhelp` — this list
 • `!ping` — health check (results channel)
 • `!setup_test` — owner-only: create your private test channel (from the primary results channel or a thread under a results forum)
-• `!approve USER_ID` — grant Verified in the exam community and delete the private test channel (from the primary or crosspost results channel, or a result thread under a results forum; owner or that destination's moderator roles)
+• `!approve USER_ID` — grant Verified in the exam community, delete the private test channel, and post the approval in the attempt's result thread (from the primary or crosspost results channel, or a result thread under a results forum; owner or that destination's moderator roles)
 • `!purge` then reply `y` — wipe messages in the current test/retake channel (owner; not results)
 • Timer: set `test_duration_minutes` in `config.json` to a positive integer, or `null` for no deadline
 • Results destination may be a text channel or a forum/media channel (one new post per attempt)
@@ -446,13 +446,63 @@ async def purge(ctx, *, argument: str = ""):
     return
 
 
-async def announce_approval(text, *, origin_channel_id=None, member_name=None):
+async def send_to_thread(thread_id, text):
+    """Send to a result thread, reopening it first if it was archived."""
+    try:
+        await send(thread_id, text)
+        return
+    except Exception as error:
+        print(f"Send to result thread {thread_id} failed: {error}")
+    await api("PATCH", f"/channels/{thread_id}", {"archived": False})
+    await send(thread_id, text)
+
+
+async def find_result_thread(dest, attempt_id, display_name, user_id=None):
+    """Find an existing result thread by its title, including archived posts."""
+    titles = []
+    for name in (display_name, user_id):
+        if not name:
+            continue
+        titles.append(
+            str(f"Attempt #{attempt_id} — {name}")
+            .replace("\n", " ").strip()[:100]
+        )
+    titles = list(dict.fromkeys(titles))
+    try:
+        channel = await api("GET", f"/channels/{dest}")
+        guild_id = str(channel.get("guild_id") or "")
+        if guild_id:
+            try:
+                active = await api("GET", f"/guilds/{guild_id}/threads/active")
+                for thread in active.get("threads", []):
+                    if (
+                        str(thread.get("parent_id") or "") == str(dest)
+                        and thread.get("name") in titles
+                    ):
+                        return str(thread.get("id"))
+            except Exception as error:
+                print(f"Could not search active result threads in {dest}: {error}")
+        try:
+            archived = await api(
+                "GET", f"/channels/{dest}/threads/archived/public?limit=100",
+            )
+            for thread in archived.get("threads", []):
+                if thread.get("name") in titles:
+                    return str(thread.get("id"))
+        except Exception as error:
+            print(f"Could not search archived result threads in {dest}: {error}")
+    except Exception as error:
+        print(f"Could not locate result thread in {dest}: {error}")
+    return None
+
+
+async def announce_approval(text, *, origin_channel_id=None, member_name=None,
+                            attempt_id=None, user_id=None):
     """Post an approval outcome to every configured results destination.
 
     Text channels always get a normal message in the channel itself. Forum/media
-    channels get a short new post, unless the command already ran inside a
-    thread under that forum (then that thread is used instead of opening
-    another post).
+    channels post into the attempt's existing result thread when known; otherwise
+    they reuse an origin thread under that forum or open a new post.
     """
     for dest in (RESULTS_CHANNEL_ID, CROSSPOST_RESULTS_CHANNEL_ID):
         if not dest:
@@ -460,6 +510,21 @@ async def announce_approval(text, *, origin_channel_id=None, member_name=None):
         try:
             channel = await api("GET", f"/channels/{dest}")
             if is_forum_channel_type(channel.get("type")):
+                thread_id = result_thread_for(attempt_id, dest)
+                if not thread_id and attempt_id is not None:
+                    thread_id = await find_result_thread(
+                        dest, attempt_id, member_name, user_id,
+                    )
+                    if thread_id:
+                        remember_result_thread(attempt_id, dest, thread_id)
+                if thread_id:
+                    try:
+                        await send_to_thread(thread_id, text)
+                        continue
+                    except Exception as error:
+                        print(
+                            f"Approval post in result thread {thread_id} failed: {error}"
+                        )
                 if origin_channel_id:
                     try:
                         origin = await api("GET", f"/channels/{origin_channel_id}")
@@ -527,7 +592,8 @@ async def approve(ctx, *, target: str = ""):
             return
         # Require a submitted/expired test before allowing an approval command.
         attempt = db.execute(
-            "SELECT status FROM exam_attempts WHERE user_id = ? ORDER BY attempt_id DESC LIMIT 1",
+            "SELECT attempt_id, status FROM exam_attempts "
+            "WHERE user_id = ? ORDER BY attempt_id DESC LIMIT 1",
             (user_id,),
         ).fetchone()
         if not attempt or attempt["status"] not in ("completed", "expired"):
@@ -536,6 +602,7 @@ async def approve(ctx, *, target: str = ""):
                 "This member's latest attempt is not completed or expired. Wait for it to finish.",
             )
             return
+        attempt_id = attempt["attempt_id"]
         # Roles are always applied in the exam community.
         member = await api("GET", f"/guilds/{GUILD_ID}/members/{user_id}")
         if member.get("user", {}).get("bot"):
@@ -571,6 +638,8 @@ async def approve(ctx, *, target: str = ""):
         + ("" if channel_deleted else " Test channel could not be deleted; remove it manually."),
         origin_channel_id=reply_channel,
         member_name=display_name,
+        attempt_id=attempt_id,
+        user_id=user_id,
     )
 
 
@@ -682,6 +751,15 @@ def initialize_database(path):
 
             connection.execute("CREATE TABLE IF NOT EXISTS exam_migrations (name TEXT PRIMARY KEY)")
             connection.execute("CREATE TABLE IF NOT EXISTS exam_start_commands (message_id TEXT PRIMARY KEY)")
+            connection.execute("""
+                CREATE TABLE IF NOT EXISTS exam_result_threads (
+                    attempt_id INTEGER NOT NULL,
+                    destination_id TEXT NOT NULL,
+                    thread_id TEXT NOT NULL,
+                    created_at REAL NOT NULL,
+                    PRIMARY KEY (attempt_id, destination_id)
+                )
+            """)
             if not migrated:
                 if legacy:
                     connection.execute("""
@@ -715,6 +793,35 @@ with db:
             played_at REAL NOT NULL
         )
     """)
+
+
+def remember_result_thread(attempt_id, destination_id, thread_id):
+    """Remember the forum post/thread used for an attempt's results."""
+    with db:
+        db.execute(
+            """
+            INSERT INTO exam_result_threads
+                (attempt_id, destination_id, thread_id, created_at)
+            VALUES (?, ?, ?, ?)
+            ON CONFLICT(attempt_id, destination_id)
+            DO UPDATE SET
+                thread_id = excluded.thread_id,
+                created_at = excluded.created_at
+            """,
+            (attempt_id, str(destination_id), str(thread_id), time.time()),
+        )
+
+
+def result_thread_for(attempt_id, destination_id):
+    if attempt_id is None:
+        return None
+    row = db.execute(
+        "SELECT thread_id FROM exam_result_threads "
+        "WHERE attempt_id = ? AND destination_id = ?",
+        (attempt_id, str(destination_id)),
+    ).fetchone()
+    return str(row["thread_id"]) if row else None
+
 
 EXTRA_FILE = BASE_DIR / "extra_words.txt"
 WORDS = frozenset(
@@ -1193,6 +1300,7 @@ async def deliver_results_to_channel(dest, attempt_id, display_name,
             dest, thread_name, content, embeds=embeds, images=images,
             channel=channel,
         )
+        remember_result_thread(attempt_id, dest, target)
     else:
         await send(dest, content, embeds=embeds, images=images)
         target = dest
