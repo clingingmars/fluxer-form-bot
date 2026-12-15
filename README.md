@@ -106,7 +106,7 @@ Pushes to `main` run `py_compile` then SSH `deploy form-bot` into the host allow
 
 ## Commands
 
-- `!help` — command list for candidates and operators
+- `!formhelp` — command list for candidates and operators
 
 ### Operators
 

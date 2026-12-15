@@ -163,7 +163,7 @@ async def api(method, path, payload=None, image=None, images=None):
 
 EMBED_COLOR = 0x9a602d
 
-PROFILE_BIO = "Private entry exams and The Game. Try `!help`"
+PROFILE_BIO = "Private entry exams and The Game. Try `!formhelp`"
 
 HELP = """**Fluxer Form Bot**
 Private entry forms/exams, moderator review, and optional The Game word channel.
@@ -176,7 +176,7 @@ Private entry forms/exams, moderator review, and optional The Game word channel.
 • Finishing does **not** auto-grant Verified; a moderator approves you separately.
 
 **Operators**
-• `!help` — this list
+• `!formhelp` — this list
 • `!ping` — health check (results channel)
 • `!setup_test` — owner-only: create your private test channel (from the primary results channel or a thread under a results forum)
 • `!approve USER_ID` — grant Verified in the exam community and delete the private test channel (from the primary or crosspost results channel, or a result thread under a results forum; owner or that destination's moderator roles)
@@ -186,7 +186,7 @@ Private entry forms/exams, moderator review, and optional The Game word channel.
 • Crosspost: set `CROSSPOST_RESULTS_CHANNEL_ID` to mirror results into another community; `CROSSPOST_MODERATOR_ROLE_IDS` for mods there
 
 **The Game** (when `GAME_CHANNEL_ID` is set)
-Post one lowercase dictionary word per message. Rules: alternate players, chain the last letter, no repeats. Prefix commands like `!help` are ignored here."""
+Post one lowercase dictionary word per message. Rules: alternate players, chain the last letter, no repeats. Prefix commands like `!formhelp` are ignored here."""
 
 
 def make_embed(description, title=None, image=None):
@@ -364,7 +364,7 @@ async def on_ready():
     if bot._gateway:
         try:
             await bot._gateway.update_presence(
-                status="online", activity_name="!help", activity_type=0,
+                status="online", activity_name="!formhelp", activity_type=0,
             )
         except Exception as error:
             print(f"Presence update failed: {error}")
@@ -376,7 +376,7 @@ async def on_ready():
 
 
 @bot.command()
-async def help(ctx):
+async def formhelp(ctx):
     await ctx.reply(HELP)
 
 
