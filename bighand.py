@@ -106,24 +106,36 @@ HISTORY = 1 << 16
 TEST_ACCESS = VIEW | SEND | HISTORY
 
 
-async def api(method, path, payload=None, image=None):
+async def api(method, path, payload=None, image=None, images=None):
     headers = {"Authorization": f"Bot {TOKEN}"}
-    image_path = BASE_DIR / image if image else None
-    image_bytes = image_path.read_bytes() if image_path else None
+    image_paths = []
+    if image:
+        image_paths.append(BASE_DIR / image)
+    for extra_image in images or ():
+        image_paths.append(BASE_DIR / extra_image)
+    # Keep attachment order stable and avoid uploading the same file twice.
+    image_paths = list(dict.fromkeys(image_paths))
+    image_bytes = [image_path.read_bytes() for image_path in image_paths]
 
     async with aiohttp.ClientSession(headers=headers) as session:
         for _ in range(5):
             # Rebuild multipart data on every retry; consumed forms cannot be reused.
-            if image_path:
+            if image_paths:
                 body = dict(payload or {})
-                body["attachments"] = [{"id": 0, "filename": image_path.name}]
+                body["attachments"] = [
+                    {"id": index, "filename": image_path.name}
+                    for index, image_path in enumerate(image_paths)
+                ]
                 form = aiohttp.FormData()
                 form.add_field("payload_json", json.dumps(body))
-                form.add_field(
-                    "files[0]", image_bytes, filename=image_path.name,
-                    content_type=mimetypes.guess_type(image_path.name)[0]
-                    or "application/octet-stream",
-                )
+                for index, (image_path, content) in enumerate(
+                    zip(image_paths, image_bytes)
+                ):
+                    form.add_field(
+                        f"files[{index}]", content, filename=image_path.name,
+                        content_type=mimetypes.guess_type(image_path.name)[0]
+                        or "application/octet-stream",
+                    )
                 request_body = {"data": form}
             else:
                 request_body = {"json": payload}
@@ -150,8 +162,6 @@ async def api(method, path, payload=None, image=None):
     raise RuntimeError("Rate limit persisted; try again shortly.")
 
 EMBED_COLOR = 0x9a602d
-DIVIDER = "─" * 30
-SUMMARY_COLOR = 0xFFDB00
 
 PROFILE_BIO = "Private entry exams and The Game. Try `!help`"
 
@@ -169,7 +179,7 @@ Private entry forms/exams, moderator review, and optional The Game word channel.
 • `!help` — this list
 • `!ping` — health check (results channel)
 • `!setup_test` — owner-only: create your private test channel (from the primary results channel or a thread under a results forum)
-• `!approve USER_ID` — grant Verified in the exam community (from the primary or crosspost results channel, or a result thread under a results forum; owner or that destination's moderator roles)
+• `!approve USER_ID` — grant Verified in the exam community and delete the private test channel (from the primary or crosspost results channel, or a result thread under a results forum; owner or that destination's moderator roles)
 • `!purge` then reply `y` — wipe messages in the current test/retake channel (owner; not results)
 • Timer: set `test_duration_minutes` in `config.json` to a positive integer, or `null` for no deadline
 • Results destination may be a text channel or a forum/media channel (one new post per attempt)
@@ -188,15 +198,24 @@ def make_embed(description, title=None, image=None):
     return embed
 
 
-async def send(channel_id, text, image=None, mention_user=None, embed=None):
+async def send(channel_id, text, image=None, images=None, mention_user=None,
+               embed=None, embeds=None):
     payload = {
         "content": text,
         "allowed_mentions": {"parse": [], "users": [str(mention_user)] if mention_user else []},
         "nonce": uuid.uuid4().hex,
     }
+    all_embeds = []
     if embed:
-        payload["embeds"] = [embed]
-    return await api("POST", f"/channels/{channel_id}/messages", payload, image=image)
+        all_embeds.append(embed)
+    if embeds:
+        all_embeds.extend(embeds)
+    if all_embeds:
+        payload["embeds"] = all_embeds
+    return await api(
+        "POST", f"/channels/{channel_id}/messages", payload,
+        image=image, images=images,
+    )
 
 
 def current_duration_text():
@@ -282,6 +301,43 @@ async def create_test_channel(user_id):
         await send(channel["id"], welcome_intro_text())
 
         return channel["id"]
+
+
+async def member_display_name(user_id):
+    """Return the member's display name, falling back to their user ID."""
+    try:
+        member = await api("GET", f"/guilds/{GUILD_ID}/members/{user_id}")
+    except Exception as error:
+        print(f"Could not fetch display name for member {user_id}: {error}")
+        return str(user_id)
+    user = member.get("user") or {}
+    name = member.get("nick") or user.get("global_name") or user.get("username")
+    return str(name).strip() if name else str(user_id)
+
+
+async def delete_test_channel(user_id):
+    """Delete the candidate's private test-USER_ID channel, if it exists."""
+    channel_name = f"test-{user_id}"
+    try:
+        channels = await api("GET", f"/guilds/{GUILD_ID}/channels")
+    except Exception as error:
+        print(f"Could not list channels to delete {channel_name}: {error}")
+        return False
+
+    deleted = True
+    for channel in channels:
+        if channel.get("name") != channel_name:
+            continue
+        channel_id = str(channel.get("id"))
+        if channel_id == TAKE_TEST_CHANNEL_ID:
+            continue
+        try:
+            await api("DELETE", f"/channels/{channel_id}")
+            print(f"Deleted test channel {channel_name} ({channel_id})")
+        except Exception as error:
+            deleted = False
+            print(f"Could not delete test channel {channel_name}: {error}")
+    return deleted
 
 
 async def publish_profile_bio():
@@ -390,7 +446,7 @@ async def purge(ctx, *, argument: str = ""):
     return
 
 
-async def announce_approval(text, *, origin_channel_id=None, member_id=None):
+async def announce_approval(text, *, origin_channel_id=None, member_name=None):
     """Post an approval outcome to every configured results destination.
 
     Text channels always get a normal message in the channel itself. Forum/media
@@ -416,7 +472,7 @@ async def announce_approval(text, *, origin_channel_id=None, member_id=None):
                     ):
                         await send(origin_channel_id, text)
                         continue
-                name = f"Approved — {member_id}" if member_id else "Approved"
+                name = f"Approved — {member_name}" if member_name else "Approved"
                 await create_forum_post(dest, name, text, channel=channel)
             else:
                 await send(dest, text)
@@ -502,11 +558,19 @@ async def approve(ctx, *, target: str = ""):
         except Exception as error:
             cleanup_failed = True
             print(f"Verified granted but Pending cleanup failed: {error}")
+    display_name = (
+        member.get("nick")
+        or member.get("user", {}).get("global_name")
+        or member.get("user", {}).get("username")
+        or user_id
+    )
+    channel_deleted = await delete_test_channel(user_id)
     await announce_approval(
-        f"Approved member {user_id}: Verified assigned by moderator {ctx.author.id}."
-        + (" Pending could not be removed; remove it manually." if cleanup_failed else ""),
+        f"Approved member {display_name}: Verified assigned by moderator {ctx.author.id}."
+        + (" Pending could not be removed; remove it manually." if cleanup_failed else "")
+        + ("" if channel_deleted else " Test channel could not be deleted; remove it manually."),
         origin_channel_id=reply_channel,
-        member_id=user_id,
+        member_name=display_name,
     )
 
 
@@ -846,6 +910,7 @@ async def finish_exam(attempt_id, status):
 
     channel_id = row["channel_id"]
     user_id = row["user_id"]
+    display_name = await member_display_name(user_id)
     questions = json.loads(row["questions"])
     answers = json.loads(row["answers"])
 
@@ -937,21 +1002,22 @@ async def finish_exam(attempt_id, status):
         await sweep_channel(channel_id, summary_id)
 
     if graded_count:
-        summary = (
-            f"**Member ID:** {row['user_id']}\n"
+        summary_text = (
+            f"**Entry test #{attempt_id}: {status}**\n"
+            f"**Member:** {display_name}\n"
             f"**Channel:** <#{channel_id}>\n"
             f"**Answered:** {len(answers)}/{len(questions)}\n"
             f"**Score:** {score}/{graded_count}\n"
             f"**Responses for review:** {manual_submitted}/{manual_total}"
         )
     else:
-        summary = (
-            f"**Member ID:** {row['user_id']}\n"
+        summary_text = (
+            f"**Entry test #{attempt_id}: {status}**\n"
+            f"**Member:** {display_name}\n"
             f"**Channel:** <#{channel_id}>\n"
+            f"**Answered:** {len(answers)}/{len(questions)}\n"
             "**Grading:** Manual review"
         )
-    summary_embed = make_embed(summary, title=f"Entry test #{attempt_id}: {status}")
-    summary_embed["color"] = SUMMARY_COLOR
 
     destinations = [RESULTS_CHANNEL_ID]
     if CROSSPOST_RESULTS_CHANNEL_ID:
@@ -960,7 +1026,7 @@ async def finish_exam(attempt_id, status):
     for dest in destinations:
         try:
             await deliver_results_to_channel(
-                dest, attempt_id, user_id, summary_embed, reports,
+                dest, attempt_id, display_name, summary_text, reports,
             )
         except Exception as error:
             label = "Crosspost" if dest == CROSSPOST_RESULTS_CHANNEL_ID else "Results"
@@ -1009,7 +1075,8 @@ def forum_tags_for_new_post(channel):
     return None
 
 
-async def create_forum_post(forum_id, name, content, embed=None, channel=None):
+async def create_forum_post(forum_id, name, content, embed=None, embeds=None,
+                            images=None, channel=None):
     """Create a forum/media post; returns the new thread channel id."""
     if channel is None:
         channel = await api("GET", f"/channels/{forum_id}")
@@ -1018,8 +1085,13 @@ async def create_forum_post(forum_id, name, content, embed=None, channel=None):
         "allowed_mentions": {"parse": []},
         "nonce": uuid.uuid4().hex,
     }
+    all_embeds = []
     if embed:
-        message["embeds"] = [embed]
+        all_embeds.append(embed)
+    if embeds:
+        all_embeds.extend(embeds)
+    if all_embeds:
+        message["embeds"] = all_embeds
     body = {
         "name": str(name).replace("\n", " ").strip()[:100] or "Form result",
         "message": message,
@@ -1031,6 +1103,7 @@ async def create_forum_post(forum_id, name, content, embed=None, channel=None):
         "POST",
         f"/channels/{forum_id}/threads",
         body,
+        images=images,
     )
     thread_id = str(thread.get("id") or "")
     if not thread_id:
@@ -1047,49 +1120,90 @@ async def post_results_notice(dest, text, *, thread_name="Form Bot notice"):
         await send(dest, text)
 
 
-async def resolve_results_post_target(dest, *, thread_name, starter_content, starter_embed=None):
+# Fluxer limits for one message: 4000 content characters for bots and 6000
+# characters across all embeds (4096 per embed description).
+MESSAGE_CONTENT_LIMIT = 4000
+EMBED_TOTAL_LIMIT = 6000
+EMBED_DESCRIPTION_LIMIT = 4096
+
+
+def split_text(text, limit):
+    """Split text into a head that fits limit and a remaining tail."""
+    if limit <= 0 or not text:
+        return "", text
+    if len(text) <= limit:
+        return text, ""
+    cut = text.rfind("\n\n", 0, limit)
+    if cut < limit // 2:
+        cut = text.rfind("\n", 0, limit)
+    if cut < limit // 2:
+        cut = limit
+    return text[:cut].rstrip(), text[cut:].lstrip()
+
+
+def build_result_message(summary_text, reports):
+    """Pack the summary and every answer into one message where possible.
+
+    Reports stay in graded-then-manual order. They go into embeds, with any
+    overflow moved into the message content if a form is unusually long.
     """
-    Return the channel id to post follow-up messages into.
-    Forum/media destinations get a new post; text destinations are used as-is
-    after an optional starter message.
-    """
-    channel = await api("GET", f"/channels/{dest}")
-    if is_forum_channel_type(channel.get("type")):
-        return await create_forum_post(
-            dest, thread_name, starter_content, embed=starter_embed, channel=channel,
+    ordered_reports = [report for report in reports if not report[2]]
+    ordered_reports += [report for report in reports if report[2]]
+    report_text = "\n\n".join(report for report, _, _ in ordered_reports)
+    images = list(dict.fromkeys(
+        image for _, image, _ in ordered_reports if image
+    ))
+
+    content = summary_text
+    remaining = report_text
+    content_room = MESSAGE_CONTENT_LIMIT - len(summary_text) - 2
+    if len(remaining) > EMBED_TOTAL_LIMIT and content_room > 0:
+        head, remaining = split_text(remaining, content_room)
+        content += "\n\n" + head
+
+    embeds = []
+    embed_room = EMBED_TOTAL_LIMIT
+    while remaining and embed_room > 0:
+        chunk, remaining = split_text(
+            remaining, min(EMBED_DESCRIPTION_LIMIT, embed_room),
         )
-    await send(dest, starter_content, embed=starter_embed)
-    return dest
+        if not chunk:
+            break
+        embeds.append(make_embed(chunk))
+        embed_room -= len(chunk)
+
+    return content, embeds, remaining, images
 
 
-async def deliver_results_to_channel(dest, attempt_id, user_id, summary_embed, reports):
-    """Post summary first, then full per-question reports (graded, then manual).
+async def deliver_results_to_channel(dest, attempt_id, display_name,
+                                     summary_text, reports):
+    """Post the summary and all answers in a single message.
 
-    When dest is a forum or media channel, opens a new post for this attempt and
-    writes the reports into that thread.
+    Forum/media destinations get one new post/thread; text destinations get one
+    message. The display name is used for the post title and summary.
     """
-    target = await resolve_results_post_target(
-        dest,
-        thread_name=f"Attempt #{attempt_id} — {user_id}",
-        starter_content=DIVIDER,
-        starter_embed=summary_embed,
+    content, embeds, leftover, images = build_result_message(
+        summary_text, reports,
     )
+    channel = await api("GET", f"/channels/{dest}")
+    thread_name = f"Attempt #{attempt_id} — {display_name}"
 
-    async def send_reports(manual):
-        for report, image, is_manual in reports:
-            if is_manual != manual:
-                continue
-            for offset in range(0, len(report), 1750):
-                await send(
-                    target,
-                    (f"{DIVIDER}\n" if offset == 0 else "")
-                    + f"Attempt #{attempt_id} — member {user_id}\n"
-                    + report[offset:offset + 1750],
-                    image=image if offset == 0 else None,
-                )
+    if is_forum_channel_type(channel.get("type")):
+        target = await create_forum_post(
+            dest, thread_name, content, embeds=embeds, images=images,
+            channel=channel,
+        )
+    else:
+        await send(dest, content, embeds=embeds, images=images)
+        target = dest
 
-    await send_reports(False)
-    await send_reports(True)
+    # Only extremely long forms should need this fallback; normal attempts fit
+    # entirely in the single message above.
+    while leftover:
+        chunk, leftover = split_text(leftover, MESSAGE_CONTENT_LIMIT)
+        if not chunk:
+            break
+        await send(target, chunk)
 
 
 async def results_root_for_channel(channel):

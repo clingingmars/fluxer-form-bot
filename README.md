@@ -10,12 +10,12 @@ Upstream code came from another operator’s instance. The source keeps their re
 2. Optionally assigns Pending, then creates a private `test-USER_ID` channel.
 3. Candidate types `!start`. The bot loads `questions.json` / `config.json` (timer only if configured).
 4. Graded multiple-choice answers are scored automatically. Open-ended answers, picture responses, and choices without a `correct` letter go to moderator review.
-5. Results post to the private results destination (summary first, then full reports). That destination may be a text channel or a **forum/media** channel (one new post/thread per attempt). Optionally the same packet is mirrored to a second community. Completing a form does **not** auto-grant Verified.
-6. An authorized reviewer types `!approve USER_ID` in the primary or crosspost results channel, or inside a result thread under a results forum; Verified is always granted in the exam community.
+5. Results post to the private results destination as one message per attempt (summary and every answer together, using the candidate's display name). That destination may be a text channel or a **forum/media** channel (one new post/thread per attempt). Optionally the same packet is mirrored to a second community. Completing a form does **not** auto-grant Verified.
+6. An authorized reviewer types `!approve USER_ID` in the primary or crosspost results channel, or inside a result thread under a results forum; Verified is always granted in the exam community and the candidate's private test channel is deleted.
 7. `!purge` (confirm with `y`) clears messages in a test or retake channel.
 8. Enforces The Game rules in the configured game channel.
 
-Test channels are not deleted automatically. Channel permissions control access beyond Pending alone.
+Test channels are deleted automatically when a candidate is approved. Channel permissions control access beyond Pending alone.
 
 ## Important files
 
@@ -112,7 +112,7 @@ Pushes to `main` run `py_compile` then SSH `deploy form-bot` into the host allow
 
 - `!ping` — health in results channel
 - `!setup_test` — owner-only private test channel (from primary results channel or a thread under a results forum)
-- `!approve USER_ID` — grant Verified in the exam guild (and clear Pending if set); works from the primary or crosspost results channel, or a result thread under a results forum
+- `!approve USER_ID` — grant Verified in the exam guild (and clear Pending if set), then delete the private test channel; works from the primary or crosspost results channel, or a result thread under a results forum
 - `!purge` then `y` — wipe messages in the current test/retake channel
 
 ## Timer (`config.json`)
