@@ -106,26 +106,41 @@ HISTORY = 1 << 16
 TEST_ACCESS = VIEW | SEND | HISTORY
 
 
+def normalize_image_ref(ref):
+    """Return (relative_path, upload_filename) for an image path or (path, name) pair."""
+    if isinstance(ref, (tuple, list)) and len(ref) == 2:
+        path, filename = ref
+        return str(path), str(filename)
+    path = str(ref)
+    return path, Path(path).name
+
+
 async def api(method, path, payload=None, image=None, images=None,
               attachments_in_message=False):
     headers = {"Authorization": f"Bot {TOKEN}"}
-    image_paths = []
+    # Each entry is (disk path under BASE_DIR, multipart upload filename).
+    image_files = []
+    seen_paths = set()
+    refs = []
     if image:
-        image_paths.append(BASE_DIR / image)
-    for extra_image in images or ():
-        image_paths.append(BASE_DIR / extra_image)
-    # Keep attachment order stable and avoid uploading the same file twice.
-    image_paths = list(dict.fromkeys(image_paths))
-    image_bytes = [image_path.read_bytes() for image_path in image_paths]
+        refs.append(image)
+    refs.extend(images or ())
+    for ref in refs:
+        rel_path, upload_name = normalize_image_ref(ref)
+        if rel_path in seen_paths:
+            continue
+        seen_paths.add(rel_path)
+        image_files.append((BASE_DIR / rel_path, upload_name))
+    image_bytes = [image_path.read_bytes() for image_path, _ in image_files]
 
     async with aiohttp.ClientSession(headers=headers) as session:
         for _ in range(5):
             # Rebuild multipart data on every retry; consumed forms cannot be reused.
-            if image_paths:
+            if image_files:
                 body = dict(payload or {})
                 attachments = [
-                    {"id": index, "filename": image_path.name}
-                    for index, image_path in enumerate(image_paths)
+                    {"id": index, "filename": upload_name}
+                    for index, (_, upload_name) in enumerate(image_files)
                 ]
                 # Forum/media thread creation nests attachments under message.
                 if attachments_in_message:
@@ -136,12 +151,12 @@ async def api(method, path, payload=None, image=None, images=None,
                     body["attachments"] = attachments
                 form = aiohttp.FormData()
                 form.add_field("payload_json", json.dumps(body))
-                for index, (image_path, content) in enumerate(
-                    zip(image_paths, image_bytes)
+                for index, ((image_path, upload_name), content) in enumerate(
+                    zip(image_files, image_bytes)
                 ):
                     form.add_field(
-                        f"files[{index}]", content, filename=image_path.name,
-                        content_type=mimetypes.guess_type(image_path.name)[0]
+                        f"files[{index}]", content, filename=upload_name,
+                        content_type=mimetypes.guess_type(upload_name)[0]
                         or "application/octet-stream",
                     )
                 request_body = {"data": form}
@@ -197,12 +212,13 @@ Private entry forms/exams, moderator review, and optional The Game word channel.
 Post one lowercase dictionary word per message. Rules: alternate players, chain the last letter, no repeats. Prefix commands like `!formhelp` are ignored here."""
 
 
-def make_embed(description, title=None, image=None):
+def make_embed(description, title=None, image=None, attachment_name=None):
     embed = {"description": description, "color": EMBED_COLOR}
     if title:
         embed["title"] = title
     if image:
-        embed["image"] = {"url": "attachment://" + Path(image).name}
+        filename = attachment_name or Path(image).name
+        embed["image"] = {"url": "attachment://" + filename}
     return embed
 
 
@@ -1116,10 +1132,12 @@ async def finish_exam(attempt_id, status):
     if summary_id:
         await sweep_channel(channel_id, summary_id)
 
+    # Member ID is first and labeled so a numeric nick cannot be mistaken for it.
     if graded_count:
         summary_text = (
             f"**Entry test #{attempt_id}: {status}**\n"
-            f"**Member:** {display_name} (`{user_id}`)\n"
+            f"**Member ID:** `{user_id}`\n"
+            f"**Member:** {display_name}\n"
             f"**Channel:** <#{channel_id}>\n"
             f"**Answered:** {len(answers)}/{len(questions)}\n"
             f"**Score:** {score}/{graded_count}\n"
@@ -1128,7 +1146,8 @@ async def finish_exam(attempt_id, status):
     else:
         summary_text = (
             f"**Entry test #{attempt_id}: {status}**\n"
-            f"**Member:** {display_name} (`{user_id}`)\n"
+            f"**Member ID:** `{user_id}`\n"
+            f"**Member:** {display_name}\n"
             f"**Channel:** <#{channel_id}>\n"
             f"**Answered:** {len(answers)}/{len(questions)}\n"
             "**Grading:** Manual review"
@@ -1262,18 +1281,27 @@ def build_result_message(summary_text, reports):
     """Pack the summary and every answer into one message where possible.
 
     Reports stay in graded-then-manual order. Each report gets its own embed so
-    question images stay linked via attachment:// on that embed. Overflow that
-    cannot fit the embed budget is returned as (text, image) follow-ups.
+    question images stay linked via attachment:// on that embed. Upload names are
+    prefixed with an index so two different files that share a basename do not
+    collide. Overflow that cannot fit the embed budget is returned as
+    (text, image_ref) follow-ups.
     """
     ordered_reports = [report for report in reports if not report[2]]
     ordered_reports += [report for report in reports if report[2]]
 
     content = summary_text
     embeds = []
-    images = []
-    leftover = []  # list of (text, image_or_None)
+    images = []  # (relative_path, unique_upload_name)
+    leftover = []  # list of (text, image_ref_or_None)
     embed_chars = 0
     pending = list(ordered_reports)
+    attachment_index = 0
+
+    def image_ref(path):
+        nonlocal attachment_index
+        upload_name = f"{attachment_index}-{Path(path).name}"
+        attachment_index += 1
+        return (path, upload_name)
 
     while pending:
         report, image, _ = pending.pop(0)
@@ -1292,7 +1320,7 @@ def build_result_message(summary_text, reports):
             chunks.append(chunk)
 
         for index, chunk in enumerate(chunks):
-            use_image = image if index == 0 else None
+            use_image = image_ref(image) if index == 0 and image else None
             if (
                 len(embeds) >= MAX_EMBEDS
                 or embed_chars + len(chunk) > EMBED_TOTAL_LIMIT
@@ -1301,15 +1329,23 @@ def build_result_message(summary_text, reports):
                 for later in chunks[index + 1:]:
                     leftover.append((later, None))
                 for later_report, later_image, _ in pending:
-                    leftover.append((later_report, later_image))
+                    leftover.append((
+                        later_report,
+                        image_ref(later_image) if later_image else None,
+                    ))
                 pending.clear()
                 break
-            embeds.append(make_embed(chunk, image=use_image))
-            embed_chars += len(chunk)
             if use_image:
+                _, upload_name = use_image
+                embeds.append(
+                    make_embed(chunk, image=use_image[0], attachment_name=upload_name)
+                )
                 images.append(use_image)
+            else:
+                embeds.append(make_embed(chunk))
+            embed_chars += len(chunk)
 
-    return content, embeds, leftover, list(dict.fromkeys(images))
+    return content, embeds, leftover, images
 
 
 async def deliver_results_to_channel(dest, attempt_id, display_name, user_id,
