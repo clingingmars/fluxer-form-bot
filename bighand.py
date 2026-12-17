@@ -106,7 +106,8 @@ HISTORY = 1 << 16
 TEST_ACCESS = VIEW | SEND | HISTORY
 
 
-async def api(method, path, payload=None, image=None, images=None):
+async def api(method, path, payload=None, image=None, images=None,
+              attachments_in_message=False):
     headers = {"Authorization": f"Bot {TOKEN}"}
     image_paths = []
     if image:
@@ -122,10 +123,17 @@ async def api(method, path, payload=None, image=None, images=None):
             # Rebuild multipart data on every retry; consumed forms cannot be reused.
             if image_paths:
                 body = dict(payload or {})
-                body["attachments"] = [
+                attachments = [
                     {"id": index, "filename": image_path.name}
                     for index, image_path in enumerate(image_paths)
                 ]
+                # Forum/media thread creation nests attachments under message.
+                if attachments_in_message:
+                    message = dict(body.get("message") or {})
+                    message["attachments"] = attachments
+                    body["message"] = message
+                else:
+                    body["attachments"] = attachments
                 form = aiohttp.FormData()
                 form.add_field("payload_json", json.dumps(body))
                 for index, (image_path, content) in enumerate(
@@ -1111,7 +1119,7 @@ async def finish_exam(attempt_id, status):
     if graded_count:
         summary_text = (
             f"**Entry test #{attempt_id}: {status}**\n"
-            f"**Member:** {display_name}\n"
+            f"**Member:** {display_name} (`{user_id}`)\n"
             f"**Channel:** <#{channel_id}>\n"
             f"**Answered:** {len(answers)}/{len(questions)}\n"
             f"**Score:** {score}/{graded_count}\n"
@@ -1120,7 +1128,7 @@ async def finish_exam(attempt_id, status):
     else:
         summary_text = (
             f"**Entry test #{attempt_id}: {status}**\n"
-            f"**Member:** {display_name}\n"
+            f"**Member:** {display_name} (`{user_id}`)\n"
             f"**Channel:** <#{channel_id}>\n"
             f"**Answered:** {len(answers)}/{len(questions)}\n"
             "**Grading:** Manual review"
@@ -1133,7 +1141,7 @@ async def finish_exam(attempt_id, status):
     for dest in destinations:
         try:
             await deliver_results_to_channel(
-                dest, attempt_id, display_name, summary_text, reports,
+                dest, attempt_id, display_name, user_id, summary_text, reports,
             )
         except Exception as error:
             label = "Crosspost" if dest == CROSSPOST_RESULTS_CHANNEL_ID else "Results"
@@ -1211,6 +1219,7 @@ async def create_forum_post(forum_id, name, content, embed=None, embeds=None,
         f"/channels/{forum_id}/threads",
         body,
         images=images,
+        attachments_in_message=True,
     )
     thread_id = str(thread.get("id") or "")
     if not thread_id:
@@ -1228,10 +1237,11 @@ async def post_results_notice(dest, text, *, thread_name="Form Bot notice"):
 
 
 # Fluxer limits for one message: 4000 content characters for bots and 6000
-# characters across all embeds (4096 per embed description).
+# characters across all embeds (4096 per embed description). At most 10 embeds.
 MESSAGE_CONTENT_LIMIT = 4000
 EMBED_TOTAL_LIMIT = 6000
 EMBED_DESCRIPTION_LIMIT = 4096
+MAX_EMBEDS = 10
 
 
 def split_text(text, limit):
@@ -1251,49 +1261,71 @@ def split_text(text, limit):
 def build_result_message(summary_text, reports):
     """Pack the summary and every answer into one message where possible.
 
-    Reports stay in graded-then-manual order. They go into embeds, with any
-    overflow moved into the message content if a form is unusually long.
+    Reports stay in graded-then-manual order. Each report gets its own embed so
+    question images stay linked via attachment:// on that embed. Overflow that
+    cannot fit the embed budget is returned as (text, image) follow-ups.
     """
     ordered_reports = [report for report in reports if not report[2]]
     ordered_reports += [report for report in reports if report[2]]
-    report_text = "\n\n".join(report for report, _, _ in ordered_reports)
-    images = list(dict.fromkeys(
-        image for _, image, _ in ordered_reports if image
-    ))
 
     content = summary_text
-    remaining = report_text
-    content_room = MESSAGE_CONTENT_LIMIT - len(summary_text) - 2
-    if len(remaining) > EMBED_TOTAL_LIMIT and content_room > 0:
-        head, remaining = split_text(remaining, content_room)
-        content += "\n\n" + head
-
     embeds = []
-    embed_room = EMBED_TOTAL_LIMIT
-    while remaining and embed_room > 0:
-        chunk, remaining = split_text(
-            remaining, min(EMBED_DESCRIPTION_LIMIT, embed_room),
-        )
-        if not chunk:
-            break
-        embeds.append(make_embed(chunk))
-        embed_room -= len(chunk)
+    images = []
+    leftover = []  # list of (text, image_or_None)
+    embed_chars = 0
+    pending = list(ordered_reports)
 
-    return content, embeds, remaining, images
+    while pending:
+        report, image, _ = pending.pop(0)
+        remaining = report
+        chunks = []
+        while remaining:
+            if len(remaining) <= EMBED_DESCRIPTION_LIMIT:
+                chunk, remaining = remaining, ""
+            else:
+                chunk, remaining = split_text(remaining, EMBED_DESCRIPTION_LIMIT)
+                if not chunk:
+                    chunk, remaining = (
+                        remaining[:EMBED_DESCRIPTION_LIMIT],
+                        remaining[EMBED_DESCRIPTION_LIMIT:],
+                    )
+            chunks.append(chunk)
+
+        for index, chunk in enumerate(chunks):
+            use_image = image if index == 0 else None
+            if (
+                len(embeds) >= MAX_EMBEDS
+                or embed_chars + len(chunk) > EMBED_TOTAL_LIMIT
+            ):
+                leftover.append((chunk, use_image))
+                for later in chunks[index + 1:]:
+                    leftover.append((later, None))
+                for later_report, later_image, _ in pending:
+                    leftover.append((later_report, later_image))
+                pending.clear()
+                break
+            embeds.append(make_embed(chunk, image=use_image))
+            embed_chars += len(chunk)
+            if use_image:
+                images.append(use_image)
+
+    return content, embeds, leftover, list(dict.fromkeys(images))
 
 
-async def deliver_results_to_channel(dest, attempt_id, display_name,
+async def deliver_results_to_channel(dest, attempt_id, display_name, user_id,
                                      summary_text, reports):
     """Post the summary and all answers in a single message.
 
     Forum/media destinations get one new post/thread; text destinations get one
-    message. The display name is used for the post title and summary.
+    message. The durable member ID is used for the post title so !approve stays
+    unambiguous; display_name remains in the summary body.
     """
     content, embeds, leftover, images = build_result_message(
         summary_text, reports,
     )
     channel = await api("GET", f"/channels/{dest}")
-    thread_name = f"Attempt #{attempt_id} — {display_name}"
+    # Prefer the snowflake in the title (fits the 100-char limit; !approve uses it).
+    thread_name = f"Attempt #{attempt_id} — {user_id}"
 
     if is_forum_channel_type(channel.get("type")):
         target = await create_forum_post(
@@ -1305,13 +1337,16 @@ async def deliver_results_to_channel(dest, attempt_id, display_name,
         await send(dest, content, embeds=embeds, images=images)
         target = dest
 
-    # Only extremely long forms should need this fallback; normal attempts fit
-    # entirely in the single message above.
-    while leftover:
-        chunk, leftover = split_text(leftover, MESSAGE_CONTENT_LIMIT)
-        if not chunk:
-            break
-        await send(target, chunk)
+    # Only extremely long forms should need this fallback; each leftover piece
+    # keeps its own image so pictured questions stay linked.
+    for text, image in leftover:
+        for offset in range(0, len(text), MESSAGE_CONTENT_LIMIT):
+            chunk = text[offset:offset + MESSAGE_CONTENT_LIMIT]
+            await send(
+                target,
+                chunk,
+                image=image if offset == 0 else None,
+            )
 
 
 async def results_root_for_channel(channel):
